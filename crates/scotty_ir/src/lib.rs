@@ -232,13 +232,13 @@ pub fn link(
     payload_variants.insert("Ok".to_string(), vec!["val".to_string()]);
     payload_variants.insert("Err".to_string(), vec!["err".to_string()]);
 
-    // Detect `use cloudflare::<service>` imports (e.g. `r2`, `kv`, `queue`, `alarm`, `d1`).
+    // Detect `use [lib::]cloudflare::<service>` imports (e.g. `r2`, `kv`, `queue`, `alarm`, `d1`).
     let mut cf_use_aliases: BTreeMap<String, CloudflareService> = BTreeMap::new();
 
     for item in &spock_ast.items {
         match item {
             spock::Item::Use(u) => {
-                if u.module.dirs.len() == 1 && u.module.dirs[0].text == "cloudflare" {
+                if u.module.dirs.last().is_some_and(|d| d.text == "cloudflare") {
                     let svc = match u.module.file.text.as_str() {
                         "r2" => Some(CloudflareService::R2),
                         "kv" => Some(CloudflareService::Kv),

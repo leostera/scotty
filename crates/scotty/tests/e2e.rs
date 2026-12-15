@@ -436,7 +436,7 @@ fn generated_cli_works_for_chat_and_two_phase() {
 
 #[test]
 fn cloudflare_stdlib_examples_doc_store_auction_job_queue() {
-    let spec_dir = examples_dir().join("spec");
+    let spec_dir = examples_dir();
 
     // 1. DocStore (cloudflare::r2 + cloudflare::kv)
     let doc_dir = tempfile::tempdir().unwrap();
