@@ -8,7 +8,7 @@ Write your distributed protocol once in pure [Spock](https://github.com/leostera
 
 1. **Logic stays pure (`.spock`):** Define `actor`s, `struct` topologies, `send`/`send_all`/`receive`, invariants, mailboxes (`Ordered`/`Selective`/`Unordered`, `RepeatsAllowed`/`Deduplicated`, `Ephemeral`/`Durable`, `Cap(N)`), and `faults = [drop, duplicate, reorder, crash]`.
 2. **Realization is additive (`.scotty`):** Bind uninterpreted domain types to concrete runtime types (`type RM = String`), map each `actor` to a SQLite Durable Object, resolve `any { ... }` choices via HTTP routes, `auto` guards, DO `alarm()` timeouts, or JS/TS decision hooks, and configure custom domains + Cloudflare Access (`workers_dev = false`).
-3. **Compile & simulate:** `scotty build` emits clean JavaScript Workers + SQLite Durable Object classes + `wrangler.jsonc`. `scotty sim` runs the exact generated DO classes under a deterministic DO simulator with eviction and network fault injection while asserting your `.spock` invariants on every step.
+3. **Compile & simulate:** `scotty build` emits a self-contained Cloudflare `cf` project (`cloudflare.config.ts`, `vite.config.ts`, `package.json`, `src/index.mjs`, `src/runtime.mjs`) so you can run `cf dev` or `cf deploy` directly. `scotty sim` runs the exact generated DO classes under a deterministic DO simulator with eviction and network fault injection while asserting your `.spock` invariants on every step.
 
 ## Quick start
 
@@ -16,18 +16,19 @@ Write your distributed protocol once in pure [Spock](https://github.com/leostera
 cargo gc build --release -p scotty
 
 # Inspect resolved actor topology and structural message interfaces
-./target/release/scotty inspect examples/two_phase.scotty
+./target/release/scotty inspect examples/chat.scotty
 
 # Verify the linked Spock spec + validate .scotty bindings
-./target/release/scotty check examples/two_phase.scotty
+./target/release/scotty check examples/chat.scotty
 
-# Compile to Cloudflare Workers + Durable Objects JS
-./target/release/scotty build examples/two_phase.scotty -o dist/two_phase
+# Compile to a self-contained Cloudflare `cf` project (cloudflare.config.ts + DO SQLite JS)
+./target/release/scotty build examples/chat.scotty -o dist/chat
+cd dist/chat && bun install && cf build   # or: cf dev / cf deploy
 
 # Run deterministic DO simulation (evictions, drops, duplicates, reordering)
 ./target/release/scotty sim examples/two_phase.scotty --seeds 50 --faults drop,duplicate,reorder,crash
 
-# Preflight (spock check + DO-DST + wrangler dry-run) or deploy with Access verification
+# Full preflight (spock check + DO-DST + Access verification) + `cf deploy`
 ./target/release/scotty deploy examples/chat.scotty --domain chat.example.com --dry-run
 ```
 
@@ -35,8 +36,8 @@ cargo gc build --release -p scotty
 
 - `crates/scotty_syntax` — Lexer, parser, and AST for `.scotty` files.
 - `crates/scotty_ir` — Links `.spock` (via `spock_syntax`) + `.scotty`, validates actor/message/model/security contracts.
-- `crates/scotty_codegen` — Compiles validated deployments to Cloudflare Workers + SQLite Durable Objects JS, `wrangler.jsonc`, and the deterministic DO simulator harness.
-- `crates/scotty` — CLI (`inspect`, `check`, `build`, `sim`).
+- `crates/scotty_codegen` — Compiles validated deployments to a Cloudflare `cf` project (`cloudflare.config.ts`, `vite.config.ts`, `package.json`, SQLite DO JS, and `ScottySim`).
+- `crates/scotty` — CLI (`inspect`, `check`, `build`, `sim`, `deploy`).
 - `docs/rfds/RFD0001-scotty-language.md` — Language design, DO mapping, fault/mailbox contract, and roadmap.
 
 ## License

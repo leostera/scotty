@@ -36,14 +36,14 @@ enum Cmd {
         #[arg(long)]
         cloud: bool,
     },
-    /// Compile `.spock` + `.scotty` to a Cloudflare Workers + SQLite Durable Objects JS bundle.
+    /// Compile `.spock` + `.scotty` to a self-contained Cloudflare `cf` project (`cloudflare.config.ts`).
     Build {
         /// Path to the `.scotty` file.
         file: PathBuf,
-        /// Output directory for generated Workers + DO JS and `wrangler.jsonc`.
+        /// Output directory for the generated `cf` project (`cloudflare.config.ts`, `src/`).
         #[arg(short, long, default_value = "dist")]
         out: PathBuf,
-        /// Optional custom domain to bake into `wrangler.jsonc` (`workers_dev` is always false).
+        /// Optional custom domain to bake into `cloudflare.config.ts` (`workersDev` is always false).
         #[arg(long)]
         domain: Option<String>,
     },
@@ -89,7 +89,7 @@ enum Cmd {
         /// Skip `scotty sim` preflight.
         #[arg(long)]
         skip_sim: bool,
-        /// Build and run `wrangler deploy --dry-run` without pushing live.
+        /// Build and run `cf build` (or `cf deploy --dry-run`) without uploading live.
         #[arg(long)]
         dry_run: bool,
     },
@@ -256,6 +256,7 @@ fn cmd_build(file: &Path, out: &Path, domain_override: Option<&str>) -> ExitCode
     for rel in bundle.files.keys() {
         println!("  {}", out.join(rel).display());
     }
+    println!("next: cd {} && bun install && cf deploy", out.display());
     ExitCode::SUCCESS
 }
 
@@ -337,7 +338,28 @@ fn cmd_deploy(
         return ExitCode::FAILURE;
     }
 
-    // 5. Cloudflare Access verification gate (fail-closed for live deploys).
+    // 5. Ensure JS dependencies (`@cloudflare/vite-plugin`, `cf`, `vite`) are installed for `cf`.
+    if !out_dir.join("node_modules").exists() {
+        let (pm, args): (&str, &[&str]) = if Command::new("bun").arg("--version").output().is_ok() {
+            ("bun", &["install", "--no-progress"])
+        } else {
+            ("npm", &["install", "--no-audit", "--no-fund"])
+        };
+        println!("==> installing cf build deps in {} via `{pm}`", out_dir.display());
+        match Command::new(pm).args(args).current_dir(&out_dir).status() {
+            Ok(st) if st.success() => {}
+            Ok(st) => {
+                eprintln!("error: `{pm} install` exited with {st}");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("error: failed to run `{pm}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // 6. Cloudflare Access verification gate (fail-closed for live deploys).
     if dep.summary.access_required && !dry_run {
         println!("==> [4/4] verifying Cloudflare Access application & policy for `{domain}`");
         if let Err(reason) = verify_cloudflare_access(&domain) {
@@ -345,38 +367,42 @@ fn cmd_deploy(
             return ExitCode::FAILURE;
         }
     } else if dry_run {
-        println!("==> [4/4] dry-run: validating bundle with `wrangler deploy --dry-run`");
+        println!("==> [4/4] dry-run: validating `cloudflare.config.ts` bundle with `cf build`");
     }
 
-    // 6. Invoke `wrangler deploy` (or `wrangler deploy --dry-run`).
-    let mut cmd = Command::new("wrangler");
-    cmd.arg("deploy");
+    // 7. Invoke `cf build` (for --dry-run) or `cf deploy`.
+    let mut cmd = Command::new("cf");
     if dry_run {
-        cmd.arg("--dry-run");
+        cmd.arg("build");
+    } else {
+        cmd.arg("deploy");
     }
     cmd.current_dir(&out_dir);
+    if let Some(DomainSpec::Env(var, _)) = &dep.summary.domain {
+        cmd.env(var, &domain);
+    }
     match cmd.status() {
         Ok(st) if st.success() => {
             if dry_run {
                 println!(
-                    "ok  dry-run bundle valid for `{}` (domain: {domain}, access: {}, workers_dev: false)",
+                    "ok  dry-run `cf build` valid for `{}` (domain: {domain}, access: {}, workersDev: false)",
                     dep.summary.worker_name,
                     if dep.summary.access_required { "required" } else { "none" }
                 );
             } else {
                 println!(
-                    "ok  deployed `{}` to https://{domain} (workers_dev: false)",
+                    "ok  deployed `{}` to https://{domain} via `cf deploy` (workersDev: false)",
                     dep.summary.worker_name
                 );
             }
             ExitCode::SUCCESS
         }
         Ok(st) => {
-            eprintln!("error: `wrangler deploy` exited with {st}");
+            eprintln!("error: `cf` exited with {st}");
             ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("error: failed to invoke `wrangler`: {e} (install wrangler to deploy)");
+            eprintln!("error: failed to invoke `cf`: {e} (install Cloudflare CLI `cf` to deploy)");
             ExitCode::FAILURE
         }
     }

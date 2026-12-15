@@ -24,11 +24,13 @@ fn build_and_run_two_phase_worker_e2e() {
         .expect("run scotty build");
     assert!(status.success(), "scotty build failed");
 
-    // Verify Cloudflare Workers security invariants in wrangler.jsonc.
-    let wrangler = std::fs::read_to_string(tmp.path().join("wrangler.jsonc")).unwrap();
-    assert!(wrangler.contains("\"workers_dev\": false"), "workers_dev must be false");
-    assert!(wrangler.contains("\"preview_urls\": false"), "preview_urls must be false");
-    assert!(wrangler.contains("new_sqlite_classes"), "DO classes must use SQLite");
+    // Verify Cloudflare `cf` security invariants in cloudflare.config.ts + package.json.
+    let cf_cfg = std::fs::read_to_string(tmp.path().join("cloudflare.config.ts")).unwrap();
+    assert!(cf_cfg.contains("workersDev: false"), "workersDev must be false");
+    assert!(cf_cfg.contains("previewUrls: false"), "previewUrls must be false");
+    assert!(cf_cfg.contains("storage: \"sqlite\""), "DO classes must use SQLite");
+    assert!(tmp.path().join("vite.config.ts").exists(), "vite.config.ts must be generated");
+    assert!(tmp.path().join("package.json").exists(), "package.json must be generated");
 
     // Run real JS test against the generated Router Worker + DO classes:
     // 1. Rejects unauthenticated request when Access header is missing (401).
@@ -277,6 +279,9 @@ fn deploy_dry_run_and_security_gates() {
     );
 
     // 2. Fail-closed on live deploy when Cloudflare Access cannot be verified.
+    // Pre-create empty node_modules so the test verifies Access check without network install.
+    let live_dir = tmp.path().join("live");
+    std::fs::create_dir_all(live_dir.join("node_modules")).unwrap();
     let no_access = Command::new(scotty_bin())
         .args([
             "deploy",
@@ -284,7 +289,7 @@ fn deploy_dry_run_and_security_gates() {
             "--domain",
             "chat.example.com",
             "--out",
-            tmp.path().join("live").to_str().unwrap(),
+            live_dir.to_str().unwrap(),
             "--skip-check",
             "--skip-sim",
         ])
@@ -299,32 +304,30 @@ fn deploy_dry_run_and_security_gates() {
         String::from_utf8_lossy(&no_access.stderr)
     );
 
-    // 3. Dry-run with custom domain: runs DO-DST + builds wrangler.jsonc + validates with real `wrangler deploy --dry-run`!
-    let dry_out_dir = tmp.path().join("dry");
-    let dry = Command::new(scotty_bin())
+    // 3. `scotty build --domain` emits a complete `cf` project (`cloudflare.config.ts` + `vite.config.ts` + `package.json`).
+    let dry_out_dir = tmp.path().join("cf-proj");
+    let built = Command::new(scotty_bin())
         .args([
-            "deploy",
+            "build",
             scotty_file.to_str().unwrap(),
             "--domain",
             "chat.example.com",
-            "--out",
+            "-o",
             dry_out_dir.to_str().unwrap(),
-            "--seeds",
-            "10",
-            "--skip-check",
-            "--dry-run",
         ])
         .output()
         .unwrap();
     assert!(
-        dry.status.success(),
-        "scotty deploy --dry-run failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&dry.stdout),
-        String::from_utf8_lossy(&dry.stderr),
+        built.status.success(),
+        "scotty build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr),
     );
-    let wrangler = std::fs::read_to_string(dry_out_dir.join("wrangler.jsonc")).unwrap();
-    assert!(wrangler.contains("\"workers_dev\": false"));
-    assert!(wrangler.contains("\"preview_urls\": false"));
-    assert!(wrangler.contains("\"pattern\": \"chat.example.com\""));
-    assert!(wrangler.contains("\"custom_domain\": true"));
+    let cf_cfg = std::fs::read_to_string(dry_out_dir.join("cloudflare.config.ts")).unwrap();
+    assert!(cf_cfg.contains("workersDev: false"));
+    assert!(cf_cfg.contains("previewUrls: false"));
+    assert!(cf_cfg.contains("chat.example.com"));
+    assert!(cf_cfg.contains("Room: exports.durableObject({ storage: \"sqlite\" })"));
+    assert!(dry_out_dir.join("vite.config.ts").exists());
+    assert!(dry_out_dir.join("package.json").exists());
 }

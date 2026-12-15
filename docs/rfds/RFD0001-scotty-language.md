@@ -62,10 +62,11 @@ app TwoPhaseApp {
 }
 ```
 
-Running `scotty build examples/two_phase.scotty` generates:
-- `src/index.mjs`: Router Worker + `export class TM extends DurableObject` + `export class ResourceManager extends DurableObject`.
-- `src/runtime.mjs`: Transactional SQLite actor runtime + `ScottySim` deterministic simulator.
-- `wrangler.jsonc`: Cloudflare Worker configuration with SQLite DO migrations, `workers_dev: false`, `preview_urls: false`.
+Running `scotty build examples/two_phase.scotty` generates a self-contained Cloudflare `cf` project:
+- `cloudflare.config.ts`: Typed `cf/config` declaring SQLite Durable Object bindings & exports, `workersDev: false`, `previewUrls: false`, and custom domain routing.
+- `vite.config.ts` & `package.json`: `@cloudflare/vite-plugin` + `cf` scripts (`cf build`, `cf dev`, `cf deploy`).
+- `src/index.mjs`: Router Worker + `export class TM extends ScottyDurableObject` + `export class ResourceManager extends ScottyDurableObject`.
+- `src/runtime.mjs`: Transactional SQLite actor runtime (with Hibernatable WebSockets) + `ScottySim` deterministic simulator.
 
 ## 5. Reference-Level Explanation
 
@@ -112,7 +113,7 @@ Spock `actor` `loop(self)` bodies use `any { ... }` to allow multiple enabled st
 
 ## 6. Security and Privacy
 
-- Generated `wrangler.jsonc` unconditionally sets `"workers_dev": false` and `"preview_urls": false`.
+- Generated `cloudflare.config.ts` unconditionally sets `workersDev: false` and `previewUrls: false`.
 - `access = required` injects an Access JWT header presence check (`Cf-Access-Jwt-Assertion`) on the Router Worker (fail-closed in production; bypassable only in explicit local simulation).
 - Internal DO RPCs (`deliver`, `_state`, `_step`) are only callable via DO stub bindings, never directly exposed on public routes unless explicitly mapped.
 
