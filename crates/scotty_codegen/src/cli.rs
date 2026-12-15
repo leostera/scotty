@@ -137,7 +137,7 @@ pub fn emit_cli_mjs(dep: &Deployment) -> String {
 // Works against a live Cloudflare Worker (`--url https://...` / `cf dev`)
 // OR completely locally in-process via `--sim` (ScottySim).
 
-import {{ execFileSync }} from "node:child_process";
+import {{ execFileSync, spawnSync }} from "node:child_process";
 import * as readline from "node:readline";
 import worker, {{ ACTOR_CLASSES, TOPOLOGY, INVARIANTS }} from "../src/index.mjs";
 import {{ ScottySim }} from "../src/runtime.mjs";
@@ -217,17 +217,59 @@ function resolveAccessJwt(url, flags) {{
   if (flags.access_jwt) return String(flags.access_jwt);
   if (process.env.SCOTTY_ACCESS_JWT) return process.env.SCOTTY_ACCESS_JWT;
   if (url.startsWith("https://")) {{
+    const origin = new URL(url).origin;
     try {{
-      const tok = execFileSync("cloudflared", ["access", "token", "--app", url], {{
+      const tok = execFileSync("cloudflared", ["access", "token", `-app=${{origin}}`], {{
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
       }}).trim();
-      if (tok) return tok;
+      if (tok && tok.split(".").length === 3) return tok;
     }} catch {{
-      // cloudflared unavailable or not logged in
+      // cloudflared unavailable or not logged in yet
     }}
   }}
   return null;
+}}
+
+function tryCloudflaredLogin(url) {{
+  const origin = new URL(url).origin;
+  const res = spawnSync("cloudflared", ["access", "login", origin], {{
+    stdio: ["inherit", "ignore", "inherit"],
+  }});
+  if (res.status !== 0) return null;
+  try {{
+    const tok = execFileSync("cloudflared", ["access", "token", `-app=${{origin}}`], {{
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }}).trim();
+    return tok && tok.split(".").length === 3 ? tok : null;
+  }} catch {{
+    return null;
+  }}
+}}
+
+function buildAuthHeaders(baseUrl, flags, jwtOverride = null) {{
+  const headers = {{}};
+  if (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET) {{
+    headers["CF-Access-Client-Id"] = process.env.CF_ACCESS_CLIENT_ID.trim();
+    headers["CF-Access-Client-Secret"] = process.env.CF_ACCESS_CLIENT_SECRET.trim();
+  }}
+  const jwt = jwtOverride || resolveAccessJwt(baseUrl, flags);
+  if (jwt) {{
+    headers["Cf-Access-Jwt-Assertion"] = jwt;
+    headers["cf-access-token"] = jwt;
+    headers["Cookie"] = `CF_Authorization=${{jwt}}`;
+  }}
+  return {{ headers, jwt }};
+}}
+
+function isAccessRedirect(resp) {{
+  if (resp.status !== 302 && resp.status !== 303 && resp.status !== 401 && resp.status !== 403) {{
+    return false;
+  }}
+  const loc = resp.headers.get("location") || "";
+  const www = resp.headers.get("www-authenticate") || "";
+  return loc.includes("cloudflareaccess.com") || loc.includes("/cdn-cgi/access/login") || www.includes("Cloudflare-Access");
 }}
 
 function buildPath(pattern, pathParams, flags) {{
@@ -264,14 +306,24 @@ async function runHttpRoute(route, flags) {{
   const pathname = buildPath(route.path, route.pathParams, flags);
   const fullUrl = `${{baseUrl}}${{pathname}}`;
 
-  const headers = {{ "content-type": "application/json" }};
-  const jwt = flags.sim ? null : resolveAccessJwt(baseUrl, flags);
-  if (META.accessRequired && !flags.sim && !jwt) {{
-    throw new Error(
-      `this app requires Cloudflare Access (Cf-Access-Jwt-Assertion). Pass --access-jwt <token> (e.g. --access-jwt dev for local cf dev), set $SCOTTY_ACCESS_JWT, or use --sim.`,
-    );
+  let {{ headers: authHeaders, jwt }} = flags.sim
+    ? {{ headers: {{}}, jwt: null }}
+    : buildAuthHeaders(baseUrl, flags);
+  if (META.accessRequired && !flags.sim && !jwt && !authHeaders["CF-Access-Client-Id"]) {{
+    if (baseUrl.startsWith("https://") && process.stdin.isTTY) {{
+      const fresh = tryCloudflaredLogin(baseUrl);
+      if (fresh) {{
+        ({{ headers: authHeaders, jwt }} = buildAuthHeaders(baseUrl, flags, fresh));
+      }}
+    }}
+    if (!jwt && !authHeaders["CF-Access-Client-Id"]) {{
+      const origin = baseUrl.startsWith("http") ? new URL(baseUrl).origin : baseUrl;
+      throw new Error(
+        `this app requires Cloudflare Access. Run \`cloudflared access login ${{origin}}\`, pass --access-jwt <token>, set $SCOTTY_ACCESS_JWT, or use --sim.`,
+      );
+    }}
   }}
-  if (jwt) headers["Cf-Access-Jwt-Assertion"] = jwt;
+  const headers = {{ "content-type": "application/json", ...authHeaders }};
 
   let bodyObj = undefined;
   if (route.kind === "start" && route.membersField) {{
@@ -293,18 +345,35 @@ async function runHttpRoute(route, flags) {{
     }}
   }}
 
-  const init = {{
+  const makeInit = (hdrs) => ({{
     method: route.method,
-    headers,
+    headers: hdrs,
+    redirect: "manual",
     ...(bodyObj !== undefined ? {{ body: JSON.stringify(bodyObj) }} : {{}}),
-  }};
+  }});
 
   let resp;
   if (flags.sim) {{
     const sim = makeSim();
-    resp = await worker.fetch(new Request(fullUrl, init), sim.env);
+    resp = await worker.fetch(new Request(fullUrl, makeInit(headers)), sim.env);
   }} else {{
-    resp = await fetch(fullUrl, init);
+    resp = await fetch(fullUrl, makeInit(headers));
+    if (isAccessRedirect(resp)) {{
+      const origin = new URL(baseUrl).origin;
+      if (process.stdin.isTTY) {{
+        console.error(`Cloudflare Access login required for ${{origin}}; opening cloudflared...`);
+        const fresh = tryCloudflaredLogin(baseUrl);
+        if (fresh) {{
+          const {{ headers: retryAuth }} = buildAuthHeaders(baseUrl, flags, fresh);
+          resp = await fetch(fullUrl, makeInit({{ "content-type": "application/json", ...retryAuth }}));
+        }}
+      }}
+      if (isAccessRedirect(resp)) {{
+        throw new Error(
+          `Cloudflare Access authentication required for ${{origin}}. Run: cloudflared access login ${{origin}}`,
+        );
+      }}
+    }}
   }}
 
   const text = await resp.text();
@@ -403,49 +472,95 @@ async function runWsRepl(route, flags) {{
   }} else {{
     const baseUrl = String(flags.url || process.env.SCOTTY_URL || "http://localhost:5173").replace(/\/+$/, "");
     const pathname = buildPath(route.path, route.pathParams, flags);
+    const httpUrl = `${{baseUrl}}${{pathname}}`;
     const wsUrl = baseUrl.replace(/^http/, "ws") + pathname;
-    const jwt = resolveAccessJwt(baseUrl, flags);
-    if (META.accessRequired && !jwt) {{
-      throw new Error(
-        `this app requires Cloudflare Access (Cf-Access-Jwt-Assertion). Pass --access-jwt <token> (e.g. --access-jwt dev for local cf dev), set $SCOTTY_ACCESS_JWT, or use --sim.`,
-      );
+    const origin = new URL(baseUrl).origin;
+
+    let {{ headers: authHeaders, jwt }} = buildAuthHeaders(baseUrl, flags);
+    if (META.accessRequired && !jwt && !authHeaders["CF-Access-Client-Id"]) {{
+      if (baseUrl.startsWith("https://") && process.stdin.isTTY) {{
+        const fresh = tryCloudflaredLogin(baseUrl);
+        if (fresh) ({{ headers: authHeaders, jwt }} = buildAuthHeaders(baseUrl, flags, fresh));
+      }}
+      if (!jwt && !authHeaders["CF-Access-Client-Id"]) {{
+        throw new Error(
+          `this app requires Cloudflare Access. Run \`cloudflared access login ${{origin}}\`, pass --access-jwt <token>, set $SCOTTY_ACCESS_JWT, or use --sim.`,
+        );
+      }}
     }}
-    const wsOpts = jwt ? {{ headers: {{ "Cf-Access-Jwt-Assertion": jwt }} }} : undefined;
-    const ws = wsOpts ? new WebSocket(wsUrl, wsOpts) : new WebSocket(wsUrl);
 
     const pendingReplies = [];
     const buffered = [];
     let readyToPrint = false;
 
-    ws.addEventListener("message", (ev) => {{
-      let parsed = null;
-      try {{
-        parsed = JSON.parse(String(ev.data));
-      }} catch {{
-        // raw text
-      }}
-      const line = parsed ? formatWsMsg(parsed, flags.json) : String(ev.data);
-      if (readyToPrint) {{
-        printAsync(line);
-      }} else {{
-        buffered.push(line);
-      }}
-      if (parsed && pendingReplies.length > 0) {{
-        const idx = pendingReplies.findIndex((p) => p.match(parsed));
-        if (idx !== -1) {{
-          const [entry] = pendingReplies.splice(idx, 1);
-          entry.resolve(parsed);
-        }}
-      }}
-    }});
-
-    await new Promise((resolve, reject) => {{
-      ws.addEventListener("open", () => resolve());
-      ws.addEventListener("error", (err) => {{
-        const detail = err?.error?.message || err?.message || "connection rejected";
-        reject(new Error(`WebSocket connection failed to ${{wsUrl}}: ${{detail}}`));
+    const connectSocket = (hdrs) =>
+      new Promise((resolve, reject) => {{
+        const hasHdrs = Object.keys(hdrs).length > 0;
+        const sock = hasHdrs ? new WebSocket(wsUrl, {{ headers: hdrs }}) : new WebSocket(wsUrl);
+        sock.addEventListener("message", (ev) => {{
+          let parsed = null;
+          try {{
+            parsed = JSON.parse(String(ev.data));
+          }} catch {{
+            // raw text
+          }}
+          const line = parsed ? formatWsMsg(parsed, flags.json) : String(ev.data);
+          if (readyToPrint) {{
+            printAsync(line);
+          }} else {{
+            buffered.push(line);
+          }}
+          if (parsed && pendingReplies.length > 0) {{
+            const idx = pendingReplies.findIndex((p) => p.match(parsed));
+            if (idx !== -1) {{
+              const [entry] = pendingReplies.splice(idx, 1);
+              entry.resolve(parsed);
+            }}
+          }}
+        }});
+        sock.addEventListener("open", () => resolve(sock));
+        sock.addEventListener("error", (err) => {{
+          const detail = err?.error?.message || err?.message || "connection rejected";
+          reject(new Error(detail));
+        }});
       }});
-    }});
+
+    let ws;
+    try {{
+      ws = await connectSocket(authHeaders);
+    }} catch (firstErr) {{
+      // Probe over HTTP to diagnose Cloudflare Access redirects, HTTP status codes, or network errors.
+      let probe = null;
+      let probeErr = null;
+      try {{
+        probe = await fetch(httpUrl, {{ headers: authHeaders, redirect: "manual" }});
+      }} catch (e) {{
+        probeErr = e;
+      }}
+      if (probe && isAccessRedirect(probe)) {{
+        if (process.stdin.isTTY) {{
+          console.error(`Cloudflare Access login required for ${{origin}}; opening cloudflared...`);
+          const fresh = tryCloudflaredLogin(baseUrl);
+          if (fresh) {{
+            ({{ headers: authHeaders }} = buildAuthHeaders(baseUrl, flags, fresh));
+            ws = await connectSocket(authHeaders);
+          }}
+        }}
+        if (!ws) {{
+          throw new Error(
+            `Cloudflare Access authentication required for ${{origin}} (HTTP ${{probe.status}}). Run:\n  cloudflared access login ${{origin}}`,
+          );
+        }}
+      }} else if (probe && probe.status !== 426 && probe.status !== 101) {{
+        const body = (await probe.text().catch(() => "")).trim().slice(0, 200);
+        throw new Error(
+          `WebSocket connection failed to ${{wsUrl}} (HTTP ${{probe.status}}${{body ? `: ${{body}}` : ""}})`,
+        );
+      }} else {{
+        const netDetail = probeErr?.cause?.code || probeErr?.message || firstErr.message;
+        throw new Error(`WebSocket connection failed to ${{wsUrl}}: ${{netDetail}}`);
+      }}
+    }}
 
     readyToPrint = true;
     for (const line of buffered) {{
