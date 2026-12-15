@@ -1,0 +1,104 @@
+type RM;
+
+type TMPhase = | Collecting | Committed | Aborted
+type RMPhase = | Working | Prepared | RMCommitted | RMAborted
+
+struct TMState {
+    phase: TMPhase,
+    prepared: Set<RM>,
+}
+
+struct RMState {
+    phase: RMPhase,
+}
+
+actor TM(TMState) {
+    init() {
+        TMState { phase: Collecting, prepared: {} }
+    }
+
+    done(self) {
+        self.phase == Committed || self.phase == Aborted
+    }
+
+    action commit(self) {
+        require all rm: RM { rm in self.prepared };
+        send_all(RM, Commit);
+        TMState { ..self, phase: Committed }
+    }
+
+    action abort(self) {
+        send_all(RM, Abort);
+        TMState { ..self, phase: Aborted }
+    }
+
+    loop(self) {
+        any {
+            receive {
+                Prepared(rm: RM) => TMState { ..self, prepared: self.prepared | {rm} },
+            },
+            self.commit(),
+            self.abort(),
+        }
+    }
+}
+
+actor ResourceManager(RMState) {
+    init() {
+        RMState { phase: Working }
+    }
+
+    done(self) {
+        self.phase == RMCommitted || self.phase == RMAborted
+    }
+
+    loop(self) {
+        if self.phase == Working {
+            any {
+                {
+                    send(tm, Prepared(self()));
+                    RMState { phase: Prepared }
+                },
+                RMState { phase: RMAborted },
+            }
+        } else {
+            receive {
+                Commit => RMState { phase: RMCommitted },
+                Abort => RMState { phase: RMAborted },
+            }
+        }
+    }
+}
+
+struct TwoPhase {
+    tm: TM,
+    rms: Map<RM, ResourceManager>,
+}
+
+impl TwoPhase {
+    fn consistent(self) -> Bool {
+        all r1: RM, r2: RM {
+            !(self.rms[r1].phase == RMCommitted && self.rms[r2].phase == RMAborted)
+        }
+    }
+}
+
+model ideal {
+    type RM = { r1, r2 };
+    init = TwoPhase::init;
+    next = TwoPhase::next;
+    invariants = [TwoPhase::consistent];
+    symmetry = [RM];
+}
+
+model durable_object {
+    ..ideal;
+    mailbox = [Ordered, Durable, Deduplicated];
+}
+
+model lossy_net {
+    ..ideal;
+    mailbox = [Unordered, Durable, Deduplicated];
+    faults = [drop, duplicate];
+    deadlock = false;
+}

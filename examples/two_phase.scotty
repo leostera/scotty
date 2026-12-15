@@ -1,0 +1,28 @@
+use two_phase;
+
+type RM = String;
+
+app TwoPhaseApp {
+    domain = env("TWO_PHASE_DOMAIN");
+    access = required;
+
+    topology TwoPhase[tx_id: String] {
+        model = durable_object;
+        mailbox = [Ordered, Durable, Deduplicated];
+
+        durable_object tm(TM) {
+            state = sqlite;
+            auto commit;
+            timeout 30s -> abort;
+        }
+
+        durable_object rms(ResourceManager) {
+            state = sqlite;
+            decide from "./two_phase_hooks.mjs" as decideResourceManager;
+        }
+    }
+
+    route POST "/tx/:tx_id/start" -> TwoPhase[tx_id].start(body.rms);
+    route POST "/tx/:tx_id/abort" -> TwoPhase[tx_id].tm.abort();
+    route GET  "/tx/:tx_id"       -> TwoPhase[tx_id].state();
+}

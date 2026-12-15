@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/leostera/scotty"
+
+[workspace.dependencies]
+scotty_syntax = { path = "crates/scotty_syntax", version = "0.1" }
+scotty_ir = { path = "crates/scotty_ir", version = "0.1" }
+scotty_codegen = { path = "crates/scotty_codegen", version = "0.1" }
+
+spock_syntax = { git = "https://github.com/leostera/spock", branch = "main" }
+
+clap = { version = "4.6", features = ["derive"] }
+logos = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27"
+
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 1
+lto = "thin"
+
+[profile.dev.package."*"]
+opt-level = 2

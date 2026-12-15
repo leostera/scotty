@@ -1,0 +1,1022 @@
+// Scotty Durable Objects Runtime + Deterministic Simulator (RFD0001).
+// Zero external dependencies: runs identically on Cloudflare Workers (DO SQLite)
+// and locally in Node/Bun for `scotty sim`.
+
+export class RequireError extends Error {
+  constructor(msg = "require guard failed") {
+    super(msg);
+    this.name = "RequireError";
+  }
+}
+
+export function __eq(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  if (typeof a !== typeof b) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!__eq(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === "object") {
+    const ka = Object.keys(a).sort();
+    const kb = Object.keys(b).sort();
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      if (ka[i] !== kb[i] || !__eq(a[ka[i]], b[kb[i]])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function __canon(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(__canon).join(",") + "]";
+  const keys = Object.keys(v).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + __canon(v[k])).join(",") + "}";
+}
+
+export function __set(items) {
+  const seen = new Map();
+  for (const item of items) {
+    seen.set(__canon(item), item);
+  }
+  return [...seen.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map((e) => e[1]);
+}
+
+export function __setHas(set, item) {
+  const k = __canon(item);
+  for (const x of set) {
+    if (__canon(x) === k) return true;
+  }
+  return false;
+}
+
+export function __setUnion(a, b) {
+  return __set([...a, ...b]);
+}
+
+export function __setDiff(a, b) {
+  const drop = new Set(b.map(__canon));
+  return a.filter((x) => !drop.has(__canon(x)));
+}
+
+export function __setInter(a, b) {
+  const keep = new Set(b.map(__canon));
+  return a.filter((x) => keep.has(__canon(x)));
+}
+
+export function __in(lhs, rhs) {
+  if (Array.isArray(rhs)) return __setHas(rhs, lhs);
+  if (rhs && typeof rhs === "object") return Object.prototype.hasOwnProperty.call(rhs, String(lhs));
+  return false;
+}
+
+export function __tag(tag, args) {
+  return args.length === 0 ? tag : { $tag: tag, args };
+}
+
+export function __msgTag(msg) {
+  if (typeof msg === "string") return msg;
+  if (msg && typeof msg === "object" && typeof msg.$tag === "string") return msg.$tag;
+  return null;
+}
+
+export function __msgArgs(msg) {
+  if (msg && typeof msg === "object" && Array.isArray(msg.args)) return msg.args;
+  return [];
+}
+
+/**
+ * Adapter around Cloudflare DO SQLite (`ctx.storage.sql`) or SimSql.
+ */
+class SqlStore {
+  constructor(storage) {
+    this.storage = storage;
+    this.sql = storage.sql;
+    this.initialized = false;
+  }
+
+  ensureSchema() {
+    if (this.initialized) return;
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS _scotty_kv (
+        key TEXT PRIMARY KEY,
+        val TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS _scotty_inbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_id TEXT NOT NULL,
+        msg TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS _scotty_outbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        msg_id TEXT NOT NULL,
+        target_field TEXT NOT NULL,
+        target_key TEXT,
+        msg TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS _scotty_seen (
+        key TEXT PRIMARY KEY
+      );
+      CREATE TABLE IF NOT EXISTS _scotty_trace (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        entry TEXT NOT NULL
+      );
+    `);
+    this.initialized = true;
+  }
+
+  getKv(key) {
+    this.ensureSchema();
+    const rows = [...this.sql.exec("SELECT val FROM _scotty_kv WHERE key = ?", key)];
+    return rows.length > 0 ? JSON.parse(rows[0].val) : null;
+  }
+
+  setKv(key, val) {
+    this.ensureSchema();
+    this.sql.exec(
+      "INSERT OR REPLACE INTO _scotty_kv (key, val) VALUES (?, ?)",
+      key,
+      JSON.stringify(val),
+    );
+  }
+
+  hasSeen(key) {
+    this.ensureSchema();
+    const rows = [...this.sql.exec("SELECT key FROM _scotty_seen WHERE key = ?", key)];
+    return rows.length > 0;
+  }
+
+  markSeen(key) {
+    this.ensureSchema();
+    this.sql.exec("INSERT OR IGNORE INTO _scotty_seen (key) VALUES (?)", key);
+  }
+
+  inboxList() {
+    this.ensureSchema();
+    return [...this.sql.exec("SELECT seq, msg_id, msg FROM _scotty_inbox ORDER BY seq ASC")].map(
+      (r) => ({ seq: r.seq, msgId: r.msg_id, msg: JSON.parse(r.msg) }),
+    );
+  }
+
+  inboxPush(msgId, msg) {
+    this.ensureSchema();
+    this.sql.exec(
+      "INSERT INTO _scotty_inbox (msg_id, msg) VALUES (?, ?)",
+      msgId,
+      JSON.stringify(msg),
+    );
+  }
+
+  inboxRemove(seq) {
+    this.ensureSchema();
+    this.sql.exec("DELETE FROM _scotty_inbox WHERE seq = ?", seq);
+  }
+
+  inboxClear() {
+    this.ensureSchema();
+    this.sql.exec("DELETE FROM _scotty_inbox");
+  }
+
+  outboxList() {
+    this.ensureSchema();
+    return [
+      ...this.sql.exec(
+        "SELECT seq, msg_id, target_field, target_key, msg FROM _scotty_outbox ORDER BY seq ASC",
+      ),
+    ].map((r) => ({
+      seq: r.seq,
+      msgId: r.msg_id,
+      targetField: r.target_field,
+      targetKey: r.target_key,
+      msg: JSON.parse(r.msg),
+    }));
+  }
+
+  outboxPush(msgId, targetField, targetKey, msg) {
+    this.ensureSchema();
+    this.sql.exec(
+      "INSERT INTO _scotty_outbox (msg_id, target_field, target_key, msg) VALUES (?, ?, ?, ?)",
+      msgId,
+      targetField,
+      targetKey ?? null,
+      JSON.stringify(msg),
+    );
+  }
+
+  outboxRemove(seq) {
+    this.ensureSchema();
+    this.sql.exec("DELETE FROM _scotty_outbox WHERE seq = ?", seq);
+  }
+
+  appendTrace(entry) {
+    this.ensureSchema();
+    this.sql.exec("INSERT INTO _scotty_trace (entry) VALUES (?)", JSON.stringify(entry));
+  }
+
+  traceList() {
+    this.ensureSchema();
+    return [...this.sql.exec("SELECT entry FROM _scotty_trace ORDER BY seq ASC")].map((r) =>
+      JSON.parse(r.entry),
+    );
+  }
+}
+
+/**
+ * Base class for every compiled Spock actor Durable Object.
+ */
+export class ScottyDurableObject {
+  constructor(ctx, env, spec) {
+    this.ctx = ctx;
+    this.env = env;
+    this.spec = spec;
+    this.store = new SqlStore(ctx.storage);
+    this._volatileState = null;
+    this._ephemeralInbox = [];
+    this._ephemeralSeq = 1;
+    this._msgCounter = 0;
+  }
+
+  _meta() {
+    return this.store.getKv("meta") || { scopeId: "default", actorId: null, domains: {} };
+  }
+
+  _setMeta(meta) {
+    this.store.setKv("meta", meta);
+  }
+
+  _loadState() {
+    if (this.spec.stateStorage === "volatile") {
+      if (this._volatileState === null) {
+        this._volatileState = this.spec.init();
+      }
+      return this._volatileState;
+    }
+    let state = this.store.getKv("state");
+    if (state === null) {
+      state = this.spec.init();
+      this.store.setKv("state", state);
+    }
+    return state;
+  }
+
+  _saveState(nextState) {
+    if (this.spec.stateStorage === "volatile") {
+      this._volatileState = nextState;
+      return;
+    }
+    this.store.setKv("state", nextState);
+  }
+
+  _inboxList() {
+    if (this.spec.mailbox.durability === "Ephemeral") {
+      return [...this._ephemeralInbox];
+    }
+    return this.store.inboxList();
+  }
+
+  _inboxPush(msgId, msg) {
+    if (this.spec.mailbox.durability === "Ephemeral") {
+      this._ephemeralInbox.push({ seq: this._ephemeralSeq++, msgId, msg });
+      return;
+    }
+    this.store.inboxPush(msgId, msg);
+  }
+
+  _inboxRemove(seq) {
+    if (this.spec.mailbox.durability === "Ephemeral") {
+      this._ephemeralInbox = this._ephemeralInbox.filter((m) => m.seq !== seq);
+      return;
+    }
+    this.store.inboxRemove(seq);
+  }
+
+  _inboxClear() {
+    if (this.spec.mailbox.durability === "Ephemeral") {
+      this._ephemeralInbox = [];
+      return;
+    }
+    this.store.inboxClear();
+  }
+
+  _isDone(state) {
+    return this.spec.done ? Boolean(this.spec.done(state)) : false;
+  }
+
+  _makeStepCtx(meta) {
+    const sends = [];
+    return {
+      actorId: meta.actorId,
+      scopeId: meta.scopeId,
+      domains: meta.domains || {},
+      send: (targetField, targetKey, msg) => {
+        sends.push({ targetField, targetKey: targetKey ?? null, msg });
+      },
+      sendAll: (idType, targetField, msg) => {
+        const members = (meta.domains && meta.domains[idType]) || [];
+        for (const m of members) {
+          sends.push({ targetField, targetKey: m, msg });
+        }
+      },
+      sends,
+    };
+  }
+
+  _commitTransition(kind, prevState, nextState, sends, consumedInboxSeq, msgId) {
+    const run = () => {
+      this._saveState(nextState);
+      if (consumedInboxSeq != null) {
+        this._inboxRemove(consumedInboxSeq);
+      }
+      if (msgId && this.spec.mailbox.multiplicity === "Deduplicated") {
+        this.store.markSeen(`id:${msgId}`);
+      }
+      if (this.spec.mailbox.durability === "Ephemeral" && this._isDone(nextState)) {
+        this._inboxClear();
+      }
+      for (const s of sends) {
+        const outId = `${this._meta().scopeId}:${this.spec.actorName}:${this._meta().actorId ?? "singleton"}:${Date.now()}:${++this._msgCounter}`;
+        this.store.outboxPush(outId, s.targetField, s.targetKey, s.msg);
+      }
+      this.store.appendTrace({
+        actor: this.spec.actorName,
+        id: this._meta().actorId,
+        kind,
+        state: nextState,
+      });
+    };
+
+    if (typeof this.ctx.storage.transactionSync === "function") {
+      this.ctx.storage.transactionSync(run);
+    } else {
+      run();
+    }
+  }
+
+  async configure({ scopeId, actorId, domains }) {
+    const cur = this._meta();
+    const nextMeta = {
+      scopeId: scopeId ?? cur.scopeId,
+      actorId: actorId !== undefined ? actorId : cur.actorId,
+      domains: { ...(cur.domains || {}), ...(domains || {}) },
+    };
+    this._setMeta(nextMeta);
+    this._loadState();
+
+    // Schedule any configured timeout alarms if not already done.
+    if (this.spec.timeouts && this.spec.timeouts.length > 0 && !this._isDone(this._loadState())) {
+      const earliest = Math.min(...this.spec.timeouts.map((t) => t.durationMs));
+      if (typeof this.ctx.storage.setAlarm === "function") {
+        await this.ctx.storage.setAlarm(Date.now() + earliest);
+      }
+    }
+    return { ok: true, state: this._loadState(), meta: nextMeta };
+  }
+
+  async getState() {
+    const state = this._loadState();
+    return {
+      actor: this.spec.actorName,
+      state,
+      done: this._isDone(state),
+      domains: this._meta().domains || {},
+      inbox: this._inboxList().length,
+      outbox: this.store.outboxList().length,
+      trace: this.store.traceList(),
+    };
+  }
+
+  async invokeAction(actionName, args = []) {
+    const fn = this.spec.actions && this.spec.actions[actionName];
+    if (!fn) {
+      return { ok: false, status: 404, error: `unknown action ${actionName}` };
+    }
+    const prevState = this._loadState();
+    if (this._isDone(prevState)) {
+      return { ok: false, status: 409, error: "actor already done", state: prevState };
+    }
+    const meta = this._meta();
+    const stepCtx = this._makeStepCtx(meta);
+    let nextState;
+    try {
+      nextState = fn(prevState, args, stepCtx);
+    } catch (err) {
+      if (err instanceof RequireError) {
+        return { ok: false, status: 409, error: err.message, state: prevState };
+      }
+      throw err;
+    }
+    this._commitTransition(`action:${actionName}`, prevState, nextState, stepCtx.sends, null, null);
+    await this._runAfterHook(actionName, nextState, args);
+    await this._postCommit();
+    return { ok: true, status: 200, state: this._loadState(), done: this._isDone(this._loadState()) };
+  }
+
+  async deliver(msgId, msg) {
+    const { multiplicity, cap } = this.spec.mailbox;
+    if (multiplicity === "Deduplicated") {
+      const payloadKey = `msg:${__canon(msg)}`;
+      if ((msgId && this.store.hasSeen(`id:${msgId}`)) || this.store.hasSeen(payloadKey)) {
+        return { ok: true, deduplicated: true, state: this._loadState() };
+      }
+      this.store.markSeen(payloadKey);
+    }
+    const inbox = this._inboxList();
+    if (cap != null && inbox.length >= cap) {
+      return { ok: false, status: 429, error: "mailbox capacity reached" };
+    }
+    this._inboxPush(msgId || `anon:${++this._msgCounter}`, msg);
+    await this.drainInbox();
+    return { ok: true, state: this._loadState(), done: this._isDone(this._loadState()) };
+  }
+
+  async drainInbox() {
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      const prevState = this._loadState();
+      if (this._isDone(prevState)) break;
+      const inbox = this._inboxList();
+      if (inbox.length === 0) break;
+
+      const meta = this._meta();
+      const ordering = this.spec.mailbox.ordering;
+      const candidates = ordering === "Ordered" ? [inbox[0]] : inbox;
+
+      for (const item of candidates) {
+        const res = this._tryReceiveOne(prevState, item.msg, meta);
+        if (res) {
+          this._commitTransition(
+            `recv:${__msgTag(item.msg)}`,
+            prevState,
+            res.nextState,
+            res.sends,
+            item.seq,
+            item.msgId,
+          );
+          progressed = true;
+          await this._postCommit();
+          break;
+        }
+        if (ordering === "Ordered") break;
+      }
+    }
+  }
+
+  _tryReceiveOne(state, msg, meta) {
+    const handlers = this.spec.receiveHandlers || [];
+    const tag = __msgTag(msg);
+    const args = __msgArgs(msg);
+    for (const h of handlers) {
+      if (h.guard && !h.guard(state, meta)) continue;
+      for (const arm of h.arms) {
+        if (arm.tag !== tag) continue;
+        const stepCtx = this._makeStepCtx(meta);
+        try {
+          const nextState = arm.exec(state, args, stepCtx);
+          if (nextState !== undefined) {
+            return { nextState, sends: stepCtx.sends };
+          }
+        } catch (err) {
+          if (err instanceof RequireError) continue;
+          throw err;
+        }
+      }
+    }
+    return null;
+  }
+
+  async stepLocal(input = {}, forcedBranch = null) {
+    const prevState = this._loadState();
+    if (this._isDone(prevState)) {
+      return { ok: false, reason: "done", state: prevState };
+    }
+    const meta = this._meta();
+    const groups = this.spec.localBranches || [];
+    for (const g of groups) {
+      if (g.guard && !g.guard(prevState, meta)) continue;
+      if (g.branches.length === 0) continue;
+
+      let idx = forcedBranch;
+      if (idx == null && typeof this.spec.decide === "function") {
+        idx = await this.spec.decide({
+          id: meta.actorId,
+          scopeId: meta.scopeId,
+          state: prevState,
+          input,
+          branchCount: g.branches.length,
+        });
+      }
+      if (idx == null || idx < 0 || idx >= g.branches.length) {
+        idx = 0;
+      }
+
+      const stepCtx = this._makeStepCtx(meta);
+      try {
+        const nextState = g.branches[idx](prevState, stepCtx);
+        this._commitTransition(`local:${idx}`, prevState, nextState, stepCtx.sends, null, null);
+        await this._postCommit();
+        return { ok: true, branch: idx, state: this._loadState(), done: this._isDone(this._loadState()) };
+      } catch (err) {
+        if (err instanceof RequireError) {
+          return { ok: false, reason: "require_failed", state: prevState };
+        }
+        throw err;
+      }
+    }
+    return { ok: false, reason: "no_enabled_local_branch", state: prevState };
+  }
+
+  async _runAfterHook(actionName, state, args) {
+    const hook = this.spec.afterHooks && this.spec.afterHooks[actionName];
+    if (typeof hook === "function") {
+      await hook({ id: this._meta().actorId, scopeId: this._meta().scopeId, state, args, env: this.env });
+    }
+  }
+
+  async _postCommit() {
+    // 1. Run `auto <action>` rules until fixed point.
+    if (this.spec.autos && this.spec.autos.length > 0) {
+      let fired = true;
+      while (fired) {
+        fired = false;
+        const cur = this._loadState();
+        if (this._isDone(cur)) break;
+        for (const actionName of this.spec.autos) {
+          const fn = this.spec.actions[actionName];
+          if (!fn) continue;
+          const meta = this._meta();
+          const stepCtx = this._makeStepCtx(meta);
+          try {
+            const nextState = fn(cur, [], stepCtx);
+            this._commitTransition(`auto:${actionName}`, cur, nextState, stepCtx.sends, null, null);
+            await this._runAfterHook(actionName, nextState, []);
+            fired = true;
+            break;
+          } catch (err) {
+            if (err instanceof RequireError) continue;
+            throw err;
+          }
+        }
+      }
+    }
+
+    // 2. Drain any parked inbox messages newly enabled by the state transition.
+    if (!this._isDone(this._loadState()) && this._inboxList().length > 0) {
+      // Avoid infinite recursion: drainInbox calls _postCommit only on progress.
+      const prevState = this._loadState();
+      const meta = this._meta();
+      const inbox = this._inboxList();
+      const candidates = this.spec.mailbox.ordering === "Ordered" ? [inbox[0]] : inbox;
+      for (const item of candidates) {
+        const res = this._tryReceiveOne(prevState, item.msg, meta);
+        if (res) {
+          this._commitTransition(
+            `recv:${__msgTag(item.msg)}`,
+            prevState,
+            res.nextState,
+            res.sends,
+            item.seq,
+            item.msgId,
+          );
+          await this._postCommit();
+          break;
+        }
+        if (this.spec.mailbox.ordering === "Ordered") break;
+      }
+    }
+
+    // 3. Flush transactional outbox unless simulator controls delivery explicitly.
+    if (!this.env.__SCOTTY_SIM_MANUAL_FLUSH) {
+      await this.flushOutbox();
+    }
+  }
+
+  async flushOutbox() {
+    const items = this.store.outboxList();
+    const meta = this._meta();
+    for (const item of items) {
+      const targetSpec = this.spec.topology[item.targetField];
+      if (!targetSpec) continue;
+      const ns = this.env[targetSpec.doBinding];
+      if (!ns) continue;
+      const doName =
+        item.targetKey != null ? `${meta.scopeId}:${item.targetKey}` : `${meta.scopeId}`;
+      const stub = ns.get(ns.idFromName(doName));
+      const resp = await stub.fetch("http://do/__scotty/deliver", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          msgId: item.msgId,
+          msg: item.msg,
+          scopeId: meta.scopeId,
+          actorId: item.targetKey,
+          domains: meta.domains,
+        }),
+      });
+      if (resp.ok) {
+        this.store.outboxRemove(item.seq);
+      } else if (typeof this.ctx.storage.setAlarm === "function") {
+        await this.ctx.storage.setAlarm(Date.now() + 1000);
+      }
+    }
+  }
+
+  async alarm() {
+    // 1. Retry pending outbox deliveries.
+    await this.flushOutbox();
+    // 2. Fire configured timeout actions if still not done.
+    const cur = this._loadState();
+    if (!this._isDone(cur) && this.spec.timeouts) {
+      for (const t of this.spec.timeouts) {
+        await this.invokeAction(t.action, []);
+      }
+    }
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
+
+    if (url.pathname === "/__scotty/configure") {
+      return Response.json(await this.configure(body));
+    }
+    if (url.pathname === "/__scotty/state") {
+      return Response.json(await this.getState());
+    }
+    if (url.pathname === "/__scotty/deliver") {
+      if (body.scopeId || body.domains) {
+        await this.configure({
+          scopeId: body.scopeId,
+          actorId: body.actorId,
+          domains: body.domains,
+        });
+      }
+      const res = await this.deliver(body.msgId, body.msg);
+      return Response.json(res, { status: res.ok ? 200 : res.status || 409 });
+    }
+    if (url.pathname === "/__scotty/action") {
+      const res = await this.invokeAction(body.action, body.args || []);
+      return Response.json(res, { status: res.ok ? 200 : res.status || 409 });
+    }
+    if (url.pathname === "/__scotty/step") {
+      const res = await this.stepLocal(body.input || {}, body.branch ?? null);
+      return Response.json(res, { status: res.ok ? 200 : 409 });
+    }
+    return new Response("Not Found", { status: 404 });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic In-Memory Cloudflare DO Simulator (`ScottySim`)
+// ---------------------------------------------------------------------------
+
+class Mulberry32 {
+  constructor(seed) {
+    this.a = seed >>> 0;
+  }
+  next() {
+    let t = (this.a += 0x6d2b79f5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  int(max) {
+    return max <= 1 ? 0 : Math.floor(this.next() * max);
+  }
+}
+
+/**
+ * Minimal SQLite-compatible table engine backing `_scotty_*` queries inside `ScottySim`.
+ */
+class SimSql {
+  constructor() {
+    this.kv = new Map();
+    this.inbox = [];
+    this.outbox = [];
+    this.seen = new Set();
+    this.trace = [];
+    this.inboxSeq = 1;
+    this.outboxSeq = 1;
+  }
+
+  snapshot() {
+    return {
+      kv: new Map(this.kv),
+      inbox: this.inbox.map((r) => ({ ...r })),
+      outbox: this.outbox.map((r) => ({ ...r })),
+      seen: new Set(this.seen),
+      trace: [...this.trace],
+      inboxSeq: this.inboxSeq,
+      outboxSeq: this.outboxSeq,
+    };
+  }
+
+  restore(snap) {
+    this.kv = snap.kv;
+    this.inbox = snap.inbox;
+    this.outbox = snap.outbox;
+    this.seen = snap.seen;
+    this.trace = snap.trace;
+    this.inboxSeq = snap.inboxSeq;
+    this.outboxSeq = snap.outboxSeq;
+  }
+
+  exec(query, ...params) {
+    const q = query.trim().replace(/\s+/g, " ");
+    if (q.startsWith("CREATE TABLE")) return [];
+    if (q.startsWith("SELECT val FROM _scotty_kv")) {
+      return this.kv.has(params[0]) ? [{ val: this.kv.get(params[0]) }] : [];
+    }
+    if (q.startsWith("INSERT OR REPLACE INTO _scotty_kv")) {
+      this.kv.set(params[0], params[1]);
+      return [];
+    }
+    if (q.startsWith("SELECT key FROM _scotty_seen")) {
+      return this.seen.has(params[0]) ? [{ key: params[0] }] : [];
+    }
+    if (q.startsWith("INSERT OR IGNORE INTO _scotty_seen")) {
+      this.seen.add(params[0]);
+      return [];
+    }
+    if (q.startsWith("SELECT seq, msg_id, msg FROM _scotty_inbox")) {
+      return this.inbox.map((r) => ({ ...r }));
+    }
+    if (q.startsWith("INSERT INTO _scotty_inbox")) {
+      this.inbox.push({ seq: this.inboxSeq++, msg_id: params[0], msg: params[1] });
+      return [];
+    }
+    if (q.startsWith("DELETE FROM _scotty_inbox WHERE seq")) {
+      this.inbox = this.inbox.filter((r) => r.seq !== params[0]);
+      return [];
+    }
+    if (q.startsWith("DELETE FROM _scotty_inbox")) {
+      this.inbox = [];
+      return [];
+    }
+    if (q.startsWith("SELECT seq, msg_id, target_field, target_key, msg FROM _scotty_outbox")) {
+      return this.outbox.map((r) => ({ ...r }));
+    }
+    if (q.startsWith("INSERT INTO _scotty_outbox")) {
+      this.outbox.push({
+        seq: this.outboxSeq++,
+        msg_id: params[0],
+        target_field: params[1],
+        target_key: params[2],
+        msg: params[3],
+      });
+      return [];
+    }
+    if (q.startsWith("DELETE FROM _scotty_outbox WHERE seq")) {
+      this.outbox = this.outbox.filter((r) => r.seq !== params[0]);
+      return [];
+    }
+    if (q.startsWith("INSERT INTO _scotty_trace")) {
+      this.trace.push(params[0]);
+      return [];
+    }
+    if (q.startsWith("SELECT entry FROM _scotty_trace")) {
+      return this.trace.map((entry) => ({ entry }));
+    }
+    throw new Error(`SimSql unsupported query: ${q}`);
+  }
+}
+
+class SimStorage {
+  constructor() {
+    this.sql = new SimSql();
+    this.alarmAt = null;
+  }
+
+  transactionSync(fn) {
+    const snap = this.sql.snapshot();
+    try {
+      return fn();
+    } catch (err) {
+      this.sql.restore(snap);
+      throw err;
+    }
+  }
+
+  async setAlarm(ts) {
+    this.alarmAt = ts;
+  }
+}
+
+export class ScottySim {
+  constructor({ classes, topology, invariants, domainSamples, faults = {}, seed = 1, manualFlush = true, bypassAccess = true }) {
+    this.classes = classes;
+    this.topology = topology;
+    this.invariants = invariants;
+    this.domainSamples = domainSamples;
+    this.faults = faults;
+    this.manualFlush = manualFlush;
+    this.bypassAccess = bypassAccess;
+    this.rng = new Mulberry32(seed);
+    this.seed = seed;
+    this.storages = new Map();
+    this.instances = new Map();
+    this.network = []; // in-flight packets for fault injection
+    this.env = this._makeEnv();
+  }
+
+  _makeEnv() {
+    const sim = this;
+    const env = {
+      __SCOTTY_SIM_MANUAL_FLUSH: this.manualFlush,
+      __SCOTTY_BYPASS_ACCESS: this.bypassAccess,
+    };
+    for (const [binding, ActorClass] of Object.entries(this.classes)) {
+      env[binding] = {
+        idFromName(name) {
+          return `${binding}::${name}`;
+        },
+        get(id) {
+          return {
+            async fetch(url, init = {}) {
+              const inst = sim._getInstance(binding, ActorClass, id);
+              return inst.fetch(new Request(url, init));
+            },
+          };
+        },
+      };
+    }
+    return env;
+  }
+
+  _getInstance(binding, ActorClass, id) {
+    if (!this.storages.has(id)) {
+      this.storages.set(id, new SimStorage());
+    }
+    if (!this.instances.has(id)) {
+      const ctx = { id, storage: this.storages.get(id) };
+      this.instances.set(id, new ActorClass(ctx, this.env));
+    }
+    return this.instances.get(id);
+  }
+
+  /** Simulate a Cloudflare Durable Object eviction/restart (drops JS heap, keeps SQLite). */
+  evict(id) {
+    this.instances.delete(id);
+  }
+
+  async _collectTopologyState(scopeId) {
+    const globalState = {};
+    for (const [field, spec] of Object.entries(this.topology)) {
+      const ActorClass = this.classes[spec.doBinding];
+      if (spec.kind === "singleton") {
+        const id = `${spec.doBinding}::${scopeId}`;
+        const inst = this._getInstance(spec.doBinding, ActorClass, id);
+        globalState[field] = inst._loadState();
+      } else {
+        const map = {};
+        const members = this.domainSamples[spec.idType] || [];
+        for (const m of members) {
+          const id = `${spec.doBinding}::${scopeId}:${m}`;
+          const inst = this._getInstance(spec.doBinding, ActorClass, id);
+          map[m] = inst._loadState();
+        }
+        globalState[field] = map;
+      }
+    }
+    return globalState;
+  }
+
+  async _checkInvariants(scopeId, stepNum) {
+    const state = await this._collectTopologyState(scopeId);
+    for (const [invName, invFn] of Object.entries(this.invariants)) {
+      const ok = invFn(state, this.domainSamples);
+      if (!ok) {
+        return { ok: false, invariant: invName, step: stepNum, state };
+      }
+    }
+    return { ok: true };
+  }
+
+  async run({ scopeId = "sim-tx", maxSteps = 80 } = {}) {
+    const actorIds = [];
+    for (const [field, spec] of Object.entries(this.topology)) {
+      const ActorClass = this.classes[spec.doBinding];
+      if (spec.kind === "singleton") {
+        const id = `${spec.doBinding}::${scopeId}`;
+        const inst = this._getInstance(spec.doBinding, ActorClass, id);
+        await inst.configure({ scopeId, actorId: null, domains: this.domainSamples });
+        actorIds.push({ id, field, spec, actorId: null });
+      } else {
+        const members = this.domainSamples[spec.idType] || [];
+        for (const m of members) {
+          const id = `${spec.doBinding}::${scopeId}:${m}`;
+          const inst = this._getInstance(spec.doBinding, ActorClass, id);
+          await inst.configure({ scopeId, actorId: m, domains: this.domainSamples });
+          actorIds.push({ id, field, spec, actorId: m });
+        }
+      }
+    }
+
+    let check = await this._checkInvariants(scopeId, 0);
+    if (!check.ok) return { ...check, seed: this.seed, steps: 0 };
+
+    let steps = 0;
+    let evictions = 0;
+    let delivered = 0;
+    let dropped = 0;
+    let duplicated = 0;
+
+    for (let step = 1; step <= maxSteps; step++) {
+      steps = step;
+
+      // Harvest newly emitted outbox messages into simulated network.
+      for (const a of actorIds) {
+        const ActorClass = this.classes[a.spec.doBinding];
+        const inst = this._getInstance(a.spec.doBinding, ActorClass, a.id);
+        for (const out of inst.store.outboxList()) {
+          this.network.push({
+            fromId: a.id,
+            outSeq: out.seq,
+            msgId: out.msgId,
+            targetField: out.targetField,
+            targetKey: out.targetKey,
+            msg: out.msg,
+          });
+          inst.store.outboxRemove(out.seq);
+        }
+      }
+
+      // Optional DO eviction fault.
+      if (this.faults.crash && this.rng.next() < 0.15) {
+        const victim = actorIds[this.rng.int(actorIds.length)];
+        this.evict(victim.id);
+        evictions++;
+      }
+
+      // Decide whether to deliver a network packet or step an actor locally / via action.
+      const doNet = this.network.length > 0 && this.rng.next() < 0.55;
+      if (doNet) {
+        const idx = this.faults.reorder ? this.rng.int(this.network.length) : 0;
+        const pkt = this.network[idx];
+
+        if (this.faults.drop && this.rng.next() < 0.15) {
+          this.network.splice(idx, 1);
+          dropped++;
+        } else {
+          if (this.faults.duplicate && this.rng.next() < 0.2) {
+            duplicated++;
+          } else {
+            this.network.splice(idx, 1);
+          }
+          const targetSpec = this.topology[pkt.targetField];
+          if (targetSpec) {
+            const TargetClass = this.classes[targetSpec.doBinding];
+            const targetId =
+              pkt.targetKey != null
+                ? `${targetSpec.doBinding}::${scopeId}:${pkt.targetKey}`
+                : `${targetSpec.doBinding}::${scopeId}`;
+            const targetInst = this._getInstance(targetSpec.doBinding, TargetClass, targetId);
+            await targetInst.deliver(pkt.msgId, pkt.msg);
+            delivered++;
+          }
+        }
+      } else {
+        const chosen = actorIds[this.rng.int(actorIds.length)];
+        const ActorClass = this.classes[chosen.spec.doBinding];
+        const inst = this._getInstance(chosen.spec.doBinding, ActorClass, chosen.id);
+        const groups = inst.spec.localBranches || [];
+        const hasLocal = groups.some((g) => !g.guard || g.guard(inst._loadState(), inst._meta()));
+        const actionNames = Object.keys(inst.spec.actions || {});
+
+        if (hasLocal && (actionNames.length === 0 || this.rng.next() < 0.7)) {
+          const activeGroup = groups.find((g) => !g.guard || g.guard(inst._loadState(), inst._meta()));
+          const branch = this.rng.int(activeGroup.branches.length);
+          await inst.stepLocal({}, branch);
+        } else if (actionNames.length > 0) {
+          const act = actionNames[this.rng.int(actionNames.length)];
+          const paramTypes = (inst.spec.actionParamTypes && inst.spec.actionParamTypes[act]) || [];
+          const args = paramTypes.map((ty) => {
+            const vals = this.domainSamples[ty] || ["u1"];
+            return vals[this.rng.int(vals.length)];
+          });
+          await inst.invokeAction(act, args);
+        }
+      }
+
+      check = await this._checkInvariants(scopeId, step);
+      if (!check.ok) return { ...check, seed: this.seed, steps };
+    }
+
+    const finalState = await this._collectTopologyState(scopeId);
+    return {
+      ok: true,
+      seed: this.seed,
+      steps,
+      evictions,
+      delivered,
+      dropped,
+      duplicated,
+      finalState,
+    };
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "scotty_syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+logos.workspace = true
+serde.workspace = true

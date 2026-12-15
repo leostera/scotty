@@ -1,0 +1,23 @@
+use chat;
+
+type User = String;
+const MAX_MSGS = 10000;
+
+app ChatApp {
+    domain = env("CHAT_DOMAIN");
+    access = required;
+
+    topology Chat[room_id: String] {
+        model = room_safe;
+        mailbox = [Ordered, Durable, RepeatsAllowed];
+
+        durable_object room(Room) {
+            state = sqlite;
+        }
+    }
+
+    route POST "/rooms/:room_id/join"  -> Chat[room_id].room.join(body.user);
+    route POST "/rooms/:room_id/leave" -> Chat[room_id].room.leave(body.user);
+    route POST "/rooms/:room_id/post"  -> Chat[room_id].room.post(body.user);
+    route GET  "/rooms/:room_id"       -> Chat[room_id].state();
+}

@@ -1,0 +1,60 @@
+type User;
+const MAX_MSGS: Int;
+
+struct RoomState {
+    members: Set<User>,
+    msg_count: Int,
+}
+
+actor Room(RoomState) {
+    init() {
+        RoomState { members: {}, msg_count: 0 }
+    }
+
+    action join(self, user: User) {
+        require !(user in self.members);
+        RoomState { ..self, members: self.members | {user} }
+    }
+
+    action leave(self, user: User) {
+        require user in self.members;
+        RoomState { ..self, members: self.members - {user} }
+    }
+
+    action post(self, user: User) {
+        require user in self.members && self.msg_count < MAX_MSGS;
+        RoomState { ..self, msg_count: self.msg_count + 1 }
+    }
+
+    loop(self) {
+        any {
+            receive {
+                Kick(user: User) => RoomState { ..self, members: self.members - {user} },
+            },
+            any u: User {
+                self.join(u),
+                self.leave(u),
+                self.post(u),
+            },
+        }
+    }
+}
+
+struct Chat {
+    room: Room,
+}
+
+impl Chat {
+    fn non_negative_messages(self) -> Bool {
+        self.room.msg_count >= 0 && self.room.msg_count <= MAX_MSGS
+    }
+}
+
+model room_safe {
+    type User = { ada, bea };
+    const MAX_MSGS = 3;
+    init = Chat::init;
+    next = Chat::next;
+    invariants = [Chat::non_negative_messages];
+    deadlock = false;
+}
