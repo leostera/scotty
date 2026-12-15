@@ -330,4 +330,80 @@ fn deploy_dry_run_and_security_gates() {
     assert!(cf_cfg.contains("Room: exports.durableObject({ storage: \"sqlite\" })"));
     assert!(dry_out_dir.join("vite.config.ts").exists());
     assert!(dry_out_dir.join("package.json").exists());
+    assert!(dry_out_dir.join("bin/cli.mjs").exists());
+}
+
+#[test]
+fn generated_cli_works_for_chat_and_two_phase() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    // 1. Chat app: test --help + interactive WS REPL over piped stdin (`--sim`).
+    let chat_dir = tempfile::tempdir().unwrap();
+    let chat_scotty = examples_dir().join("chat.scotty");
+    assert!(
+        Command::new(scotty_bin())
+            .args(["build", chat_scotty.to_str().unwrap(), "-o", chat_dir.path().to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let cli = chat_dir.path().join("bin/cli.mjs");
+    let help = Command::new("node").args([cli.to_str().unwrap(), "--help"]).output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("room join --room-id <room_id> --user <user>"));
+    assert!(help_text.contains("ws room --room-id <room_id>"));
+
+    let mut child = Command::new("node")
+        .args([cli.to_str().unwrap(), "--sim", "ws", "room", "--room-id", "lobby"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "post ada nope").unwrap();
+        writeln!(stdin, "join ada").unwrap();
+        writeln!(stdin, "post ada hello from generated cli").unwrap();
+        writeln!(stdin, "quit").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "chat cli ws failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[error 409]"), "expected 409 on unjoined post: {stdout}");
+    assert!(stdout.contains("[ok join]"), "expected ok join: {stdout}");
+    assert!(stdout.contains("hello from generated cli"), "expected posted message: {stdout}");
+
+    // 2. TwoPhase app: test --help + `--sim start` one-shot HTTP command.
+    let tp_dir = tempfile::tempdir().unwrap();
+    let tp_scotty = examples_dir().join("two_phase.scotty");
+    assert!(
+        Command::new(scotty_bin())
+            .args(["build", tp_scotty.to_str().unwrap(), "-o", tp_dir.path().to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let tp_cli = tp_dir.path().join("bin/cli.mjs");
+    let tp_out = Command::new("node")
+        .args([tp_cli.to_str().unwrap(), "--sim", "--json", "start", "--tx-id", "tx1", "--rms", "r1,r2"])
+        .output()
+        .unwrap();
+    assert!(
+        tp_out.status.success(),
+        "two_phase cli failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tp_out.stdout),
+        String::from_utf8_lossy(&tp_out.stderr),
+    );
+    let v: serde_json::Value = serde_json::from_slice(&tp_out.stdout).unwrap();
+    assert_eq!(v["status"], 200);
+    assert_eq!(v["body"]["ok"], true);
 }

@@ -256,6 +256,7 @@ fn cmd_build(file: &Path, out: &Path, domain_override: Option<&str>) -> ExitCode
     for rel in bundle.files.keys() {
         println!("  {}", out.join(rel).display());
     }
+    println!("cli:  {}/bin/cli.mjs --help", out.display());
     println!("next: cd {} && bun install && cf deploy", out.display());
     ExitCode::SUCCESS
 }

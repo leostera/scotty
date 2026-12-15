@@ -21,9 +21,11 @@ cargo gc build --release -p scotty
 # Verify the linked Spock spec + validate .scotty bindings
 ./target/release/scotty check examples/chat.scotty
 
-# Compile to a self-contained Cloudflare `cf` project (cloudflare.config.ts + DO SQLite JS)
+# Compile to a self-contained Cloudflare `cf` project + spec-driven CLI (`bin/cli.mjs`)
 ./target/release/scotty build examples/chat.scotty -o dist/chat
-cd dist/chat && bun install && cf build   # or: cf dev / cf deploy
+./dist/chat/bin/cli.mjs --help
+./dist/chat/bin/cli.mjs --sim ws room --room-id lobby   # live local REPL (no server needed)
+cd dist/chat && bun install && cf dev                   # or: CHAT_DOMAIN=... cf deploy
 
 # Run deterministic DO simulation (evictions, drops, duplicates, reordering)
 ./target/release/scotty sim examples/two_phase.scotty --seeds 50 --faults drop,duplicate,reorder,crash
