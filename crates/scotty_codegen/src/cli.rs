@@ -265,7 +265,12 @@ async function runHttpRoute(route, flags) {{
   const fullUrl = `${{baseUrl}}${{pathname}}`;
 
   const headers = {{ "content-type": "application/json" }};
-  const jwt = resolveAccessJwt(baseUrl, flags);
+  const jwt = flags.sim ? null : resolveAccessJwt(baseUrl, flags);
+  if (META.accessRequired && !flags.sim && !jwt) {{
+    throw new Error(
+      `this app requires Cloudflare Access (Cf-Access-Jwt-Assertion). Pass --access-jwt <token> (e.g. --access-jwt dev for local cf dev), set $SCOTTY_ACCESS_JWT, or use --sim.`,
+    );
+  }}
   if (jwt) headers["Cf-Access-Jwt-Assertion"] = jwt;
 
   let bodyObj = undefined;
@@ -374,6 +379,8 @@ async function runWsRepl(route, flags) {{
 
   let sendPayload;
   let closeConn;
+  let printAsync = (line) => console.log(line);
+  let waitReply = async () => {{}};
 
   if (flags.sim) {{
     const sim = makeSim();
@@ -382,7 +389,7 @@ async function runWsRepl(route, flags) {{
     const flushNew = () => {{
       const msgs = ws.messages();
       while (seen < msgs.length) {{
-        console.log(formatWsMsg(msgs[seen++], flags.json));
+        printAsync(formatWsMsg(msgs[seen++], flags.json));
       }}
     }};
     flushNew();
@@ -398,31 +405,81 @@ async function runWsRepl(route, flags) {{
     const pathname = buildPath(route.path, route.pathParams, flags);
     const wsUrl = baseUrl.replace(/^http/, "ws") + pathname;
     const jwt = resolveAccessJwt(baseUrl, flags);
+    if (META.accessRequired && !jwt) {{
+      throw new Error(
+        `this app requires Cloudflare Access (Cf-Access-Jwt-Assertion). Pass --access-jwt <token> (e.g. --access-jwt dev for local cf dev), set $SCOTTY_ACCESS_JWT, or use --sim.`,
+      );
+    }}
     const wsOpts = jwt ? {{ headers: {{ "Cf-Access-Jwt-Assertion": jwt }} }} : undefined;
     const ws = wsOpts ? new WebSocket(wsUrl, wsOpts) : new WebSocket(wsUrl);
 
-    await new Promise((resolve, reject) => {{
-      ws.addEventListener("open", () => resolve());
-      ws.addEventListener("error", (err) => reject(new Error(`WebSocket connection failed to ${{wsUrl}}: ${{err.message || err}}`)));
-    }});
+    const pendingReplies = [];
+    const buffered = [];
+    let readyToPrint = false;
 
     ws.addEventListener("message", (ev) => {{
+      let parsed = null;
       try {{
-        const msg = JSON.parse(String(ev.data));
-        console.log(formatWsMsg(msg, flags.json));
+        parsed = JSON.parse(String(ev.data));
       }} catch {{
-        console.log(String(ev.data));
+        // raw text
+      }}
+      const line = parsed ? formatWsMsg(parsed, flags.json) : String(ev.data);
+      if (readyToPrint) {{
+        printAsync(line);
+      }} else {{
+        buffered.push(line);
+      }}
+      if (parsed && pendingReplies.length > 0) {{
+        const idx = pendingReplies.findIndex((p) => p.match(parsed));
+        if (idx !== -1) {{
+          const [entry] = pendingReplies.splice(idx, 1);
+          entry.resolve(parsed);
+        }}
       }}
     }});
 
+    await new Promise((resolve, reject) => {{
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", (err) => {{
+        const detail = err?.error?.message || err?.message || "connection rejected";
+        reject(new Error(`WebSocket connection failed to ${{wsUrl}}: ${{detail}}`));
+      }});
+    }});
+
+    readyToPrint = true;
+    for (const line of buffered) {{
+      console.log(line);
+    }}
+    buffered.length = 0;
+
+    waitReply = (match) =>
+      new Promise((resolve) => {{
+        const timer = setTimeout(() => resolve(null), 3000);
+        pendingReplies.push({{
+          match,
+          resolve: (msg) => {{
+            clearTimeout(timer);
+            resolve(msg);
+          }},
+        }});
+      }});
+
     sendPayload = async (obj) => {{
+      const isState = obj.action === "state";
+      const match = isState
+        ? (m) => m.type === "snapshot"
+        : (m) => (m.type === "ack" || m.type === "error") && (!m.action || m.action === obj.action);
+      const p = !process.stdin.isTTY ? waitReply(match) : null;
       ws.send(JSON.stringify(obj));
+      if (p) await p;
     }};
     closeConn = async () => {{
       ws.close();
     }};
   }}
 
+  const isTty = Boolean(process.stdin.isTTY);
   if (!flags.json) {{
     console.log(`Connected to ${{route.field}} (${{route.actor}}) [${{scopeId}}]. Commands:`);
     if (actionHelp) console.log(actionHelp);
@@ -431,28 +488,45 @@ async function runWsRepl(route, flags) {{
 
   const rl = readline.createInterface({{
     input: process.stdin,
-    output: process.stdin.isTTY ? process.stdout : undefined,
-    terminal: Boolean(process.stdin.isTTY),
+    output: isTty ? process.stdout : undefined,
+    terminal: isTty,
   }});
+
+  if (isTty) {{
+    rl.setPrompt("> ");
+    printAsync = (line) => {{
+      readline.clearLine(process.stdout, 0);
+      readline.cursorTo(process.stdout, 0);
+      console.log(line);
+      rl.prompt(true);
+    }};
+    rl.prompt();
+  }}
 
   for await (const rawLine of rl) {{
     const trimmed = rawLine.trim();
-    if (!trimmed) continue;
+    if (!trimmed) {{
+      if (isTty) rl.prompt();
+      continue;
+    }}
     const parts = tokenizeReplLine(trimmed);
     const cmd = parts[0];
     if (cmd === "quit" || cmd === "exit") break;
     if (cmd === "help") {{
       console.log(actionHelp || "(no actions)");
       console.log("  state | quit");
+      if (isTty) rl.prompt();
       continue;
     }}
     if (cmd === "state" || cmd === "snapshot") {{
       await sendPayload({{ action: "state" }});
+      if (isTty) rl.prompt();
       continue;
     }}
     const params = actions[cmd];
     if (!params) {{
       console.error(`unknown command '${{cmd}}' (type 'help')`);
+      if (isTty) rl.prompt();
       continue;
     }}
     let args;
@@ -469,11 +543,14 @@ async function runWsRepl(route, flags) {{
     }}
     if (args.length < params.length) {{
       console.error(`usage: ${{cmd}} ${{params.map((p) => `<${{p.name}}>`).join(" ")}}`);
+      if (isTty) rl.prompt();
       continue;
     }}
     await sendPayload({{ action: cmd, args }});
+    if (isTty) rl.prompt();
   }}
 
+  rl.close();
   await closeConn();
 }}
 
