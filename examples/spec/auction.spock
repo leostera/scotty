@@ -1,0 +1,85 @@
+type Bidder;
+const MIN_INCREMENT: Int;
+const MAX_BID: Int;
+
+type AuctionStatus = | Open | Closed
+
+use cloudflare::alarm;
+
+struct AuctionState {
+    status: AuctionStatus,
+    highest_bid: Int,
+    has_winner: Bool,
+    winner: Option<Bidder>,
+    timer: alarm::Alarm,
+}
+
+actor Auction(AuctionState) {
+    init() {
+        AuctionState {
+            status: Open,
+            highest_bid: 0,
+            has_winner: false,
+            winner: None,
+            timer: alarm::Alarm::empty().set(),
+        }
+    }
+
+    done(self) {
+        self.status == Closed
+    }
+
+    action bid(self, bidder: Bidder, amount: Int) {
+        require self.status == Open;
+        require amount >= self.highest_bid + MIN_INCREMENT;
+        require amount <= MAX_BID;
+        AuctionState {
+            status: Open,
+            highest_bid: amount,
+            has_winner: true,
+            winner: Some(bidder),
+            timer: self.timer.set(),
+        }
+    }
+
+    action close(self) {
+        require self.status == Open;
+        AuctionState {
+            ..self,
+            status: Closed,
+            timer: self.timer.cancel(),
+        }
+    }
+
+    loop(self) {
+        any {
+            any b: Bidder {
+                self.bid(b, self.highest_bid + MIN_INCREMENT),
+            },
+            self.close(),
+        }
+    }
+}
+
+struct AuctionHouse {
+    auction: Auction,
+}
+
+impl AuctionHouse {
+    fn bid_in_bounds(self) -> Bool {
+        self.auction.highest_bid >= 0 && self.auction.highest_bid <= MAX_BID
+    }
+
+    fn winner_implies_positive_bid(self) -> Bool {
+        self.auction.has_winner ==> (self.auction.highest_bid >= MIN_INCREMENT)
+    }
+}
+
+model fair_auction {
+    type Bidder = { ada, bea };
+    const MIN_INCREMENT = 10;
+    const MAX_BID = 30;
+    init = AuctionHouse::init;
+    next = AuctionHouse::next;
+    invariants = [AuctionHouse::bid_in_bounds, AuctionHouse::winner_implies_positive_bid];
+}

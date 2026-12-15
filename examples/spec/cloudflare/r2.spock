@@ -1,0 +1,36 @@
+// Cloudflare R2 standard model (strongly consistent object storage).
+// Scotty recognizes `cloudflare::r2::R2` fields and compiles them to real
+// `bindings.r2(...)` + `env.<BINDING>.put/delete/get` calls.
+
+type Key;
+type Val;
+
+struct R2 {
+    objects: Map<Key, Val>,
+}
+
+impl R2 {
+    fn empty() -> R2 {
+        R2 { objects: {} }
+    }
+
+    fn has(self, k: Key) -> Bool {
+        self.objects.contains_key(k)
+    }
+
+    fn put(self, k: Key, v: Val) -> R2 {
+        R2 { objects: self.objects.update(k, v) }
+    }
+
+    fn put_if_absent(self, k: Key, v: Val) -> R2 {
+        if self.objects.contains_key(k) {
+            self
+        } else {
+            R2 { objects: self.objects.update(k, v) }
+        }
+    }
+
+    fn delete(self, k: Key) -> R2 {
+        R2 { objects: self.objects.remove(k) }
+    }
+}

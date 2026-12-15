@@ -139,7 +139,7 @@ pub fn emit_cli_mjs(dep: &Deployment) -> String {
 
 import {{ execFileSync, spawnSync }} from "node:child_process";
 import * as readline from "node:readline";
-import worker, {{ ACTOR_CLASSES, TOPOLOGY, INVARIANTS }} from "../src/index.mjs";
+import worker, {{ ACTOR_CLASSES, TOPOLOGY, INVARIANTS, CF_BINDINGS }} from "../src/index.mjs";
 import {{ ScottySim }} from "../src/runtime.mjs";
 
 const META = {meta_json};
@@ -294,6 +294,7 @@ function makeSim() {{
     classes: ACTOR_CLASSES,
     topology: TOPOLOGY,
     invariants: INVARIANTS,
+    cfBindings: CF_BINDINGS,
     domainSamples,
     seed: 1,
     manualFlush: false,

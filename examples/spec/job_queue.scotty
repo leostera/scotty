@@ -1,0 +1,24 @@
+use job_queue;
+
+type JobId = String;
+type Output = String;
+
+app JobQueueApp {
+    domain = env("JOB_QUEUE_DOMAIN");
+    access = required;
+
+    topology JobApp[workspace_id: String] {
+        model = idempotent_queue;
+        mailbox = [Ordered, Durable, Deduplicated];
+
+        durable_object pipeline(JobPipeline) {
+            state = sqlite;
+            broadcast on [submit, complete];
+        }
+    }
+
+    route POST "/workspaces/:workspace_id/submit"   -> JobApp[workspace_id].pipeline.submit(body.job);
+    route POST "/workspaces/:workspace_id/complete" -> JobApp[workspace_id].pipeline.complete(body.job, body.output);
+    route GET  "/workspaces/:workspace_id"          -> JobApp[workspace_id].state();
+    route WS   "/workspaces/:workspace_id/ws"       -> JobApp[workspace_id].pipeline;
+}

@@ -1,0 +1,28 @@
+// Cloudflare D1 standard model (strongly consistent SQLite database).
+// Scotty recognizes `cloudflare::d1::D1` fields and compiles them to real
+// `bindings.d1(...)` + `env.<BINDING>.prepare(...).run()` calls.
+
+type Key;
+type Val;
+
+struct D1 {
+    rows: Map<Key, Val>,
+}
+
+impl D1 {
+    fn empty() -> D1 {
+        D1 { rows: {} }
+    }
+
+    fn has(self, k: Key) -> Bool {
+        self.rows.contains_key(k)
+    }
+
+    fn upsert(self, k: Key, v: Val) -> D1 {
+        D1 { rows: self.rows.update(k, v) }
+    }
+
+    fn delete(self, k: Key) -> D1 {
+        D1 { rows: self.rows.remove(k) }
+    }
+}

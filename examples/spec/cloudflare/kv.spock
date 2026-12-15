@@ -1,0 +1,47 @@
+// Cloudflare Workers KV standard model (eventually consistent key-value store).
+// `committed` reflects the authoritative global store; `cached` models edge PoP
+// caches that may lag behind writes until `sync_key` propagates or `evict_cache` clears.
+// Scotty recognizes `cloudflare::kv::KV` fields and compiles them to real
+// `bindings.kv()` + `env.<BINDING>.put/delete/get` calls.
+
+type Key;
+type Val;
+
+struct KV {
+    committed: Map<Key, Val>,
+    cached: Map<Key, Val>,
+}
+
+impl KV {
+    fn empty() -> KV {
+        KV { committed: {}, cached: {} }
+    }
+
+    fn has_committed(self, k: Key) -> Bool {
+        self.committed.contains_key(k)
+    }
+
+    fn has_cached(self, k: Key) -> Bool {
+        self.cached.contains_key(k)
+    }
+
+    fn put(self, k: Key, v: Val) -> KV {
+        KV { committed: self.committed.update(k, v), cached: self.cached }
+    }
+
+    fn delete(self, k: Key) -> KV {
+        KV { committed: self.committed.remove(k), cached: self.cached }
+    }
+
+    fn sync_key(self, k: Key) -> KV {
+        if self.committed.contains_key(k) {
+            KV { committed: self.committed, cached: self.cached.update(k, self.committed[k]) }
+        } else {
+            KV { committed: self.committed, cached: self.cached.remove(k) }
+        }
+    }
+
+    fn evict_cache(self, k: Key) -> KV {
+        KV { committed: self.committed, cached: self.cached.remove(k) }
+    }
+}

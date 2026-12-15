@@ -1,0 +1,26 @@
+use auction;
+
+type Bidder = String;
+const MIN_INCREMENT = 10;
+const MAX_BID = 100000;
+
+app AuctionApp {
+    domain = env("AUCTION_DOMAIN");
+    access = required;
+
+    topology AuctionHouse[auction_id: String] {
+        model = fair_auction;
+        mailbox = [Ordered, Durable, RepeatsAllowed];
+
+        durable_object auction(Auction) {
+            state = sqlite;
+            timeout 60s -> close;
+            broadcast on [bid, close];
+        }
+    }
+
+    route POST "/auctions/:auction_id/bid"   -> AuctionHouse[auction_id].auction.bid(body.bidder, body.amount);
+    route POST "/auctions/:auction_id/close" -> AuctionHouse[auction_id].auction.close();
+    route GET  "/auctions/:auction_id"       -> AuctionHouse[auction_id].state();
+    route WS   "/auctions/:auction_id/ws"    -> AuctionHouse[auction_id].auction;
+}

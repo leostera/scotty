@@ -108,6 +108,36 @@ pub struct RouteSpec {
     pub call: RouteCall,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum CloudflareService {
+    R2,
+    Kv,
+    Queue,
+    Alarm,
+    D1,
+}
+
+impl CloudflareService {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CloudflareService::R2 => "r2",
+            CloudflareService::Kv => "kv",
+            CloudflareService::Queue => "queue",
+            CloudflareService::Alarm => "alarm",
+            CloudflareService::D1 => "d1",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CloudflareBinding {
+    pub actor_name: String,
+    pub state_field: String,
+    pub service: CloudflareService,
+    pub env_binding: String,
+    pub resource_name: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DeploymentSummary {
     pub app_name: String,
@@ -124,6 +154,7 @@ pub struct DeploymentSummary {
     pub consts: BTreeMap<String, ConstValue>,
     pub members: Vec<TopologyMember>,
     pub actors: BTreeMap<String, ActorSummary>,
+    pub cf_bindings: Vec<CloudflareBinding>,
     pub invariants: Vec<String>,
     pub routes: Vec<RouteSpec>,
 }
@@ -195,9 +226,32 @@ pub fn link(
     let mut spock_impls: BTreeMap<String, Vec<&spock::FnItem>> = BTreeMap::new();
     let mut unit_variants: BTreeSet<String> = BTreeSet::new();
     let mut payload_variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Built-in Spock Option / Result constructors.
+    unit_variants.insert("None".to_string());
+    payload_variants.insert("Some".to_string(), vec!["val".to_string()]);
+    payload_variants.insert("Ok".to_string(), vec!["val".to_string()]);
+    payload_variants.insert("Err".to_string(), vec!["err".to_string()]);
+
+    // Detect `use cloudflare::<service>` imports (e.g. `r2`, `kv`, `queue`, `alarm`, `d1`).
+    let mut cf_use_aliases: BTreeMap<String, CloudflareService> = BTreeMap::new();
 
     for item in &spock_ast.items {
         match item {
+            spock::Item::Use(u) => {
+                if u.module.dirs.len() == 1 && u.module.dirs[0].text == "cloudflare" {
+                    let svc = match u.module.file.text.as_str() {
+                        "r2" => Some(CloudflareService::R2),
+                        "kv" => Some(CloudflareService::Kv),
+                        "queue" => Some(CloudflareService::Queue),
+                        "alarm" => Some(CloudflareService::Alarm),
+                        "d1" => Some(CloudflareService::D1),
+                        _ => None,
+                    };
+                    if let Some(svc) = svc {
+                        cf_use_aliases.insert(u.name().text.clone(), svc);
+                    }
+                }
+            }
             spock::Item::Type(t) => match &t.def {
                 spock::TypeDef::Atoms => {
                     spock_atom_types.insert(t.name.text.clone());
@@ -561,16 +615,50 @@ pub fn link(
         });
     }
 
-    // Collect pure `fn(self) -> Bool` invariants on the topology struct.
+    // Resolve invariants declared on the linked Spock model (falling back to all `fn(self) -> Bool`).
+    let model_invariants = model_name
+        .as_deref()
+        .map(|m| resolve_model_invariants(m, &spock_models))
+        .unwrap_or_default();
     let invariants = spock_impls
         .get(&topo.struct_name.text)
         .map(|fns| {
             fns.iter()
-                .filter(|f| f.kind == spock::FnKind::Fn && f.self_param.is_some() && f.params.is_empty())
+                .filter(|f| {
+                    f.kind == spock::FnKind::Fn
+                        && f.self_param.is_some()
+                        && f.params.is_empty()
+                        && (model_invariants.is_empty() || model_invariants.contains(&f.name.text))
+                })
                 .map(|f| f.name.text.clone())
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+
+    // Detect Cloudflare stdlib bindings on actor state structs (`blobs: r2::R2`, `index: kv::KV`, etc.).
+    let worker_name = to_kebab_case(&scotty.app.name.text);
+    let mut cf_bindings = Vec::new();
+    for (actor_name, actor) in &spock_actors {
+        if let Some(state_name) = type_expr_name(&actor.state)
+            && let Some(state_struct) = spock_structs.get(&state_name)
+        {
+            for field in &state_struct.fields {
+                if let Some(svc) = classify_cf_field(&field.ty, &cf_use_aliases) {
+                    cf_bindings.push(CloudflareBinding {
+                        actor_name: actor_name.clone(),
+                        state_field: field.name.text.clone(),
+                        service: svc,
+                        env_binding: to_upper_snake(&field.name.text),
+                        resource_name: format!(
+                            "{}-{}",
+                            worker_name,
+                            to_kebab_case(&field.name.text)
+                        ),
+                    });
+                }
+            }
+        }
+    }
 
     if !errors.is_empty() {
         return Err(errors);
@@ -578,7 +666,7 @@ pub fn link(
 
     let summary = DeploymentSummary {
         app_name: scotty.app.name.text.clone(),
-        worker_name: to_kebab_case(&scotty.app.name.text),
+        worker_name,
         spock_file: spock_path.display().to_string(),
         domain: scotty.app.domain.clone(),
         access_required: scotty.app.access == AccessPolicy::Required,
@@ -591,6 +679,7 @@ pub fn link(
         consts,
         members,
         actors,
+        cf_bindings,
         invariants,
         routes,
     };
@@ -603,6 +692,32 @@ pub fn link(
         unit_variants,
         payload_variants,
     })
+}
+
+fn classify_cf_field(
+    ty: &spock::TypeExpr,
+    aliases: &BTreeMap<String, CloudflareService>,
+) -> Option<CloudflareService> {
+    if let spock::TypeExprKind::Path(path, _) = &ty.kind
+        && path.segments.len() >= 2
+    {
+        let module_alias = &path.segments[path.segments.len() - 2].text;
+        let type_name = &path.segments[path.segments.len() - 1].text;
+        if let Some(&svc) = aliases.get(module_alias) {
+            let matches = matches!(
+                (svc, type_name.as_str()),
+                (CloudflareService::R2, "R2")
+                    | (CloudflareService::Kv, "KV")
+                    | (CloudflareService::Queue, "Queue")
+                    | (CloudflareService::Alarm, "Alarm")
+                    | (CloudflareService::D1, "D1")
+            );
+            if matches {
+                return Some(svc);
+            }
+        }
+    }
+    None
 }
 
 fn classify_actor_field(
@@ -723,6 +838,47 @@ fn expr_has_local_nondet_any(expr: &spock::Expr) -> bool {
         spock::ExprKind::Block(b) => block_has_local_nondet_any(b),
         _ => false,
     }
+}
+
+fn resolve_model_invariants(
+    name: &str,
+    models: &BTreeMap<String, &spock::ModelItem>,
+) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    resolve_model_invariants_rec(name, models, &mut visited)
+}
+
+fn resolve_model_invariants_rec(
+    name: &str,
+    models: &BTreeMap<String, &spock::ModelItem>,
+    visited: &mut BTreeSet<String>,
+) -> BTreeSet<String> {
+    if !visited.insert(name.to_string()) {
+        return BTreeSet::new();
+    }
+    let Some(m) = models.get(name) else {
+        return BTreeSet::new();
+    };
+    let mut invs = m
+        .base
+        .as_ref()
+        .map(|b| resolve_model_invariants_rec(&b.text, models, visited))
+        .unwrap_or_default();
+
+    for entry in &m.entries {
+        if let spock::ModelEntry::Set { key, value, .. } = entry
+            && key.text == "invariants"
+            && let spock::ExprKind::Seq(items) = &value.kind
+        {
+            invs.clear();
+            for item in items {
+                if let spock::ExprKind::Path(p) = &item.kind {
+                    invs.insert(p.last().text.clone());
+                }
+            }
+        }
+    }
+    invs
 }
 
 fn resolve_model_faults(

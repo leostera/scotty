@@ -433,3 +433,170 @@ fn generated_cli_works_for_chat_and_two_phase() {
     let cli_js = std::fs::read_to_string(open_out.join("bin/cli.mjs")).unwrap();
     assert!(cli_js.contains("\"accessRequired\": false"), "CLI should not require Access when omitted");
 }
+
+#[test]
+fn cloudflare_stdlib_examples_doc_store_auction_job_queue() {
+    let spec_dir = examples_dir().join("spec");
+
+    // 1. DocStore (cloudflare::r2 + cloudflare::kv)
+    let doc_dir = tempfile::tempdir().unwrap();
+    let doc_scotty = spec_dir.join("doc_store.scotty");
+    assert!(
+        Command::new(scotty_bin())
+            .args(["build", doc_scotty.to_str().unwrap(), "-o", doc_dir.path().to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let doc_cfg = std::fs::read_to_string(doc_dir.path().join("cloudflare.config.ts")).unwrap();
+    assert!(doc_cfg.contains("BLOBS: bindings.r2("), "missing inferred R2 binding:\n{doc_cfg}");
+    assert!(doc_cfg.contains("INDEX: bindings.kv()"), "missing inferred KV binding:\n{doc_cfg}");
+
+    let doc_test_js = r#"
+import assert from "node:assert/strict";
+import worker, { ACTOR_CLASSES, TOPOLOGY, INVARIANTS, CF_BINDINGS } from "./src/index.mjs";
+import { ScottySim } from "./src/runtime.mjs";
+
+const sim = new ScottySim({
+  classes: ACTOR_CLASSES,
+  topology: TOPOLOGY,
+  invariants: INVARIANTS,
+  cfBindings: CF_BINDINGS,
+  domainSamples: { DocId: ["d1", "d2"], Body: ["hello"] },
+  seed: 1,
+  manualFlush: false,
+  bypassAccess: true,
+});
+const headers = { "content-type": "application/json" };
+
+// Upload d1 -> writes to BOTH R2 (BLOBS) and KV (INDEX)!
+const up = await worker.fetch(
+  new Request("https://docs.example.com/stores/s1/upload", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ id: "d1", body: "hello-r2" }),
+  }),
+  sim.env,
+);
+assert.equal(up.status, 200);
+assert.equal(sim.cfState.r2.BLOBS.get("default/d1"), JSON.stringify("hello-r2"));
+assert.equal(sim.cfState.kv.INDEX.get("default/d1"), JSON.stringify("Stored"));
+
+// Duplicate upload rejected by Spock `require !self.blobs.has(id)` -> 409!
+const dup = await worker.fetch(
+  new Request("https://docs.example.com/stores/s1/upload", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ id: "d1", body: "overwrite" }),
+  }),
+  sim.env,
+);
+assert.equal(dup.status, 409);
+
+// Remove d1 -> deletes from R2 and updates KV to Deleted!
+const rm = await worker.fetch(
+  new Request("https://docs.example.com/stores/s1/remove", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ id: "d1" }),
+  }),
+  sim.env,
+);
+assert.equal(rm.status, 200);
+assert.equal(sim.cfState.r2.BLOBS.has("default/d1"), false);
+assert.equal(sim.cfState.kv.INDEX.get("default/d1"), JSON.stringify("Deleted"));
+console.log("DOC_STORE_OK");
+"#;
+    std::fs::write(doc_dir.path().join("test_doc.mjs"), doc_test_js).unwrap();
+    let doc_out = Command::new("node").arg(doc_dir.path().join("test_doc.mjs")).output().unwrap();
+    assert!(
+        doc_out.status.success(),
+        "doc_store test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr),
+    );
+    assert!(
+        Command::new(scotty_bin())
+            .args(["sim", doc_scotty.to_str().unwrap(), "--seeds", "25"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 2. Auction (cloudflare::alarm + Hibernatable WS)
+    let auc_dir = tempfile::tempdir().unwrap();
+    let auc_scotty = spec_dir.join("auction.scotty");
+    assert!(
+        Command::new(scotty_bin())
+            .args(["build", auc_scotty.to_str().unwrap(), "-o", auc_dir.path().to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let auc_test_js = r#"
+import assert from "node:assert/strict";
+import { ACTOR_CLASSES, TOPOLOGY, INVARIANTS, CF_BINDINGS } from "./src/index.mjs";
+import { ScottySim } from "./src/runtime.mjs";
+
+const sim = new ScottySim({
+  classes: ACTOR_CLASSES,
+  topology: TOPOLOGY,
+  invariants: INVARIANTS,
+  cfBindings: CF_BINDINGS,
+  domainSamples: { Bidder: ["ada", "bea"] },
+  seed: 3,
+  manualFlush: false,
+  bypassAccess: true,
+});
+const ws = await sim.connectWs("item-1", "auction");
+// Bid 5 fails MIN_INCREMENT=10 -> 409!
+await ws.sendJson({ action: "bid", bidder: "ada", amount: "5" });
+assert.equal(ws.messages().at(-1).status, 409);
+// Bid 10 succeeds, updates winner & broadcasts!
+await ws.sendJson({ action: "bid", bidder: "ada", amount: "10" });
+assert.equal(ws.messages().at(-1).type, "ack");
+assert.equal(ws.messages().at(-1).state.highest_bid, 10);
+// Close auction -> done == true; subsequent bid rejected 409!
+await ws.sendJson({ action: "close" });
+assert.equal(ws.messages().at(-1).done, true);
+await ws.sendJson({ action: "bid", bidder: "bea", amount: "20" });
+assert.equal(ws.messages().at(-1).status, 409);
+console.log("AUCTION_OK");
+"#;
+    std::fs::write(auc_dir.path().join("test_auc.mjs"), auc_test_js).unwrap();
+    let auc_out = Command::new("node").arg(auc_dir.path().join("test_auc.mjs")).output().unwrap();
+    assert!(
+        auc_out.status.success(),
+        "auction test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&auc_out.stdout),
+        String::from_utf8_lossy(&auc_out.stderr),
+    );
+    assert!(
+        Command::new(scotty_bin())
+            .args(["sim", auc_scotty.to_str().unwrap(), "--seeds", "25"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 3. JobQueue (cloudflare::queue + cloudflare::r2)
+    let jq_dir = tempfile::tempdir().unwrap();
+    let jq_scotty = spec_dir.join("job_queue.scotty");
+    assert!(
+        Command::new(scotty_bin())
+            .args(["build", jq_scotty.to_str().unwrap(), "-o", jq_dir.path().to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let jq_cfg = std::fs::read_to_string(jq_dir.path().join("cloudflare.config.ts")).unwrap();
+    assert!(jq_cfg.contains("JOBS: bindings.queue("), "missing inferred Queue binding:\n{jq_cfg}");
+    assert!(jq_cfg.contains("RESULTS: bindings.r2("), "missing inferred R2 binding:\n{jq_cfg}");
+    assert!(
+        Command::new(scotty_bin())
+            .args(["sim", jq_scotty.to_str().unwrap(), "--seeds", "25"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}

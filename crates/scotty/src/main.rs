@@ -185,6 +185,15 @@ fn cmd_inspect(file: &Path, json: bool) -> ExitCode {
             m.field_name, m.actor_name, m.do_binding, m.kind, m.state_storage, msgs
         );
     }
+    if !s.cf_bindings.is_empty() {
+        println!("  cloudflare bindings (inferred from `use cloudflare::*`):");
+        for b in &s.cf_bindings {
+            println!(
+                "    - {}.{} -> env.{} ({:?}, resource: {})",
+                b.actor_name, b.state_field, b.env_binding, b.service, b.resource_name
+            );
+        }
+    }
     if !s.invariants.is_empty() {
         println!("  invariants: {}", s.invariants.join(", "));
     }
@@ -518,7 +527,7 @@ fn cmd_sim(file: &Path, seeds: u32, max_steps: u32, faults_csv: &str, json: bool
     let driver = format!(
         r#"
 import {{ ScottySim }} from "./src/runtime.mjs";
-import {{ ACTOR_CLASSES, TOPOLOGY, INVARIANTS }} from "./src/index.mjs";
+import {{ ACTOR_CLASSES, TOPOLOGY, INVARIANTS, CF_BINDINGS }} from "./src/index.mjs";
 
 const seeds = {seeds};
 const maxSteps = {max_steps};
@@ -536,6 +545,7 @@ for (let seed = 1; seed <= seeds; seed++) {{
     classes: ACTOR_CLASSES,
     topology: TOPOLOGY,
     invariants: INVARIANTS,
+    cfBindings: CF_BINDINGS,
     domainSamples,
     faults,
     seed,

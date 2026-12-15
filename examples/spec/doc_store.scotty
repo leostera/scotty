@@ -1,0 +1,24 @@
+use doc_store;
+
+type DocId = String;
+type Body = String;
+
+app DocStoreApp {
+    domain = env("DOC_STORE_DOMAIN");
+    access = required;
+
+    topology DocApp[store_id: String] {
+        model = safe;
+        mailbox = [Ordered, Durable, RepeatsAllowed];
+
+        durable_object store(DocStore) {
+            state = sqlite;
+            broadcast on [upload, remove];
+        }
+    }
+
+    route POST "/stores/:store_id/upload" -> DocApp[store_id].store.upload(body.id, body.body);
+    route POST "/stores/:store_id/remove" -> DocApp[store_id].store.remove(body.id);
+    route GET  "/stores/:store_id"        -> DocApp[store_id].state();
+    route WS   "/stores/:store_id/ws"     -> DocApp[store_id].store;
+}

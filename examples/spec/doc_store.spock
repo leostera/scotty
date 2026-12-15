@@ -1,0 +1,95 @@
+type DocId;
+type Body;
+type Status = | Stored | Deleted
+
+use cloudflare::r2 {
+    type Key = DocId;
+    type Val = Body;
+}
+use cloudflare::kv {
+    type Key = DocId;
+    type Val = Status;
+}
+
+struct StoreState {
+    blobs: r2::R2,
+    index: kv::KV,
+}
+
+actor DocStore(StoreState) {
+    init() {
+        StoreState {
+            blobs: r2::R2::empty(),
+            index: kv::KV::empty(),
+        }
+    }
+
+    action upload(self, id: DocId, body: Body) {
+        require !self.blobs.has(id);
+        StoreState {
+            blobs: self.blobs.put(id, body),
+            index: self.index.put(id, Stored),
+        }
+    }
+
+    action remove(self, id: DocId) {
+        require self.blobs.has(id);
+        StoreState {
+            blobs: self.blobs.delete(id),
+            index: self.index.put(id, Deleted),
+        }
+    }
+
+    action sync_cache(self, id: DocId) {
+        StoreState {
+            ..self,
+            index: self.index.sync_key(id),
+        }
+    }
+
+    loop(self) {
+        any id: DocId {
+            any body: Body { self.upload(id, body) },
+            self.remove(id),
+            self.sync_cache(id),
+        }
+    }
+}
+
+struct DocApp {
+    store: DocStore,
+}
+
+impl DocApp {
+    // Authoritative invariant: every doc marked Stored in KV has a matching object in R2.
+    fn stored_has_blob(self) -> Bool {
+        all id: DocId {
+            (self.store.index.has_committed(id) && self.store.index.committed[id] == Stored)
+                ==> self.store.blobs.has(id)
+        }
+    }
+
+    // False under eventual consistency: KV edge cache can lag behind committed writes!
+    fn cache_always_fresh(self) -> Bool {
+        all id: DocId {
+            self.store.index.has_committed(id)
+                ==> (self.store.index.has_cached(id)
+                    && self.store.index.cached[id] == self.store.index.committed[id])
+        }
+    }
+}
+
+model safe {
+    type DocId = { d1, d2 };
+    type Body = { hello };
+    init = DocApp::init;
+    next = DocApp::next;
+    invariants = [DocApp::stored_has_blob];
+    deadlock = false;
+}
+
+model kv_eventual_consistency_lag {
+    ..safe;
+    invariants = [DocApp::cache_always_fresh];
+    expect = invariant(DocApp::cache_always_fresh);
+}

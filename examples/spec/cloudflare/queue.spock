@@ -1,0 +1,37 @@
+// Cloudflare Queues standard model (at-least-once durable message queue).
+// Messages may be retried or delivered more than once; consumers should be idempotent.
+// Scotty recognizes `cloudflare::queue::Queue` fields and compiles them to real
+// `bindings.queue(...)` + `env.<BINDING>.send(...)` calls.
+
+type Msg;
+
+struct Queue {
+    pending: Set<Msg>,
+    delivered: Set<Msg>,
+}
+
+impl Queue {
+    fn empty() -> Queue {
+        Queue { pending: {}, delivered: {} }
+    }
+
+    fn enqueue(self, m: Msg) -> Queue {
+        Queue { pending: self.pending | {m}, delivered: self.delivered }
+    }
+
+    fn has_pending(self, m: Msg) -> Bool {
+        m in self.pending
+    }
+
+    fn mark_delivered(self, m: Msg) -> Queue {
+        Queue { pending: self.pending - {m}, delivered: self.delivered | {m} }
+    }
+
+    fn redeliver(self, m: Msg) -> Queue {
+        if m in self.delivered {
+            Queue { pending: self.pending | {m}, delivered: self.delivered }
+        } else {
+            self
+        }
+    }
+}

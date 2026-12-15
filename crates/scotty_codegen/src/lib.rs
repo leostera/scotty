@@ -9,7 +9,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use expr::{ExprCompiler, compile_const_value, compile_guard_list, decompose_loop, js_str};
-use scotty_ir::{Deployment, Durability, MemberKind, Multiplicity, Ordering, TopologyMember};
+use scotty_ir::{
+    CloudflareService, Deployment, Durability, MemberKind, Multiplicity, Ordering, TopologyMember,
+};
 use scotty_syntax::ast::{DomainSpec, RouteArg, RouteCall, StateStorage};
 use spock_syntax::ast as spock;
 
@@ -109,7 +111,7 @@ fn emit_index_mjs(
 
     writeln!(
         out,
-        "import {{\n  ScottyDurableObject,\n  RequireError,\n  __eq,\n  __set,\n  __setHas,\n  __setUnion,\n  __setDiff,\n  __setInter,\n  __in,\n  __tag,\n}} from \"./runtime.mjs\";\n"
+        "import {{\n  ScottyDurableObject,\n  RequireError,\n  __eq,\n  __set,\n  __setHas,\n  __setUnion,\n  __setDiff,\n  __setInter,\n  __in,\n  __tag,\n  __cfR2Empty,\n  __cfR2Has,\n  __cfR2Put,\n  __cfR2PutIfAbsent,\n  __cfR2Delete,\n  __cfKVEmpty,\n  __cfKVHasCommitted,\n  __cfKVHasCached,\n  __cfKVPut,\n  __cfKVDelete,\n  __cfKVSyncKey,\n  __cfKVEvictCache,\n  __cfQueueEmpty,\n  __cfQueueEnqueue,\n  __cfQueueHasPending,\n  __cfQueueMarkDelivered,\n  __cfQueueRedeliver,\n  __cfAlarmEmpty,\n  __cfAlarmIsScheduled,\n  __cfAlarmSet,\n  __cfAlarmCancel,\n  __cfAlarmFire,\n  __cfD1Empty,\n  __cfD1Has,\n  __cfD1Upsert,\n  __cfD1Delete,\n}} from \"./runtime.mjs\";\n"
     )
     .unwrap();
 
@@ -169,6 +171,22 @@ fn emit_index_mjs(
     );
     writeln!(out, "export const MAILBOX = {mailbox_js};\n").unwrap();
 
+    // Cloudflare stdlib bindings inferred from `use cloudflare::*` in `.spock`.
+    writeln!(out, "export const CF_BINDINGS = [").unwrap();
+    for b in &dep.summary.cf_bindings {
+        writeln!(
+            out,
+            "  {{ actorName: {}, stateField: {}, service: {}, envBinding: {}, resourceName: {} }},",
+            js_str(&b.actor_name),
+            js_str(&b.state_field),
+            js_str(b.service.as_str()),
+            js_str(&b.env_binding),
+            js_str(&b.resource_name),
+        )
+        .unwrap();
+    }
+    writeln!(out, "];\n").unwrap();
+
     // Index Spock ActorItems by name.
     let mut spock_actors: BTreeMap<String, &spock::ActorItem> = BTreeMap::new();
     for item in &dep.spock_ast.items {
@@ -207,16 +225,17 @@ fn emit_actor_class(
     member: &TopologyMember,
     actor: &spock::ActorItem,
 ) {
-    let compiler = ExprCompiler::for_actor(dep);
+    let init_compiler = ExprCompiler::for_actor(dep, &actor.name.text, false);
+    let compiler = ExprCompiler::for_actor(dep, &actor.name.text, true);
     let init_js = actor
         .init
         .as_ref()
-        .map(|h| compiler.compile_block_iife(&h.body))
+        .map(|h| init_compiler.compile_block_iife(&h.body))
         .unwrap_or_else(|| "({})".to_string());
     let done_js = actor
         .done
         .as_ref()
-        .map(|h| format!("(self) => ({})", compiler.compile_block_iife(&h.body)))
+        .map(|h| format!("(self) => ({})", init_compiler.compile_block_iife(&h.body)))
         .unwrap_or_else(|| "null".to_string());
 
     writeln!(out, "export class {} extends ScottyDurableObject {{", actor.name.text).unwrap();
@@ -380,7 +399,11 @@ fn emit_invariants(out: &mut String, dep: &Deployment) {
             && imp.ty.text == dep.summary.topology_struct
         {
             for f in &imp.items {
-                if f.kind == spock::FnKind::Fn && f.self_param.is_some() && f.params.is_empty() {
+                if f.kind == spock::FnKind::Fn
+                    && f.self_param.is_some()
+                    && f.params.is_empty()
+                    && dep.summary.invariants.contains(&f.name.text)
+                {
                     let body_js = c.compile_block_iife(&f.body);
                     writeln!(out, "  {}: (self, __domains) => ({body_js}),", f.name.text).unwrap();
                 }
@@ -680,6 +703,43 @@ fn emit_cloudflare_config_ts(dep: &Deployment, resolved_domain: Option<&str>) ->
         writeln!(out, "          worker: WORKER_NAME,").unwrap();
         writeln!(out, "          exportName: {},", js_str(&m.actor_name)).unwrap();
         writeln!(out, "        }}),").unwrap();
+    }
+    for b in &dep.summary.cf_bindings {
+        match b.service {
+            CloudflareService::R2 => {
+                writeln!(
+                    out,
+                    "        {}: bindings.r2({{ name: {} }}),",
+                    b.env_binding,
+                    js_str(&b.resource_name)
+                )
+                .unwrap();
+            }
+            CloudflareService::Kv => {
+                writeln!(out, "        {}: bindings.kv(),", b.env_binding).unwrap();
+            }
+            CloudflareService::Queue => {
+                writeln!(
+                    out,
+                    "        {}: bindings.queue({{ name: {} }}),",
+                    b.env_binding,
+                    js_str(&b.resource_name)
+                )
+                .unwrap();
+            }
+            CloudflareService::D1 => {
+                writeln!(
+                    out,
+                    "        {}: bindings.d1({{ name: {} }}),",
+                    b.env_binding,
+                    js_str(&b.resource_name)
+                )
+                .unwrap();
+            }
+            CloudflareService::Alarm => {
+                // Uses DO built-in `ctx.storage.setAlarm` — no extra env binding required.
+            }
+        }
     }
     writeln!(out, "      }},").unwrap();
     writeln!(out, "      exports: {{").unwrap();

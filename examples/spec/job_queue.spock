@@ -1,0 +1,89 @@
+type JobId;
+type Output;
+
+use cloudflare::queue {
+    type Msg = JobId;
+}
+use cloudflare::r2 {
+    type Key = JobId;
+    type Val = Output;
+}
+
+struct PipelineState {
+    jobs: queue::Queue,
+    results: r2::R2,
+    processed: Set<JobId>,
+}
+
+actor JobPipeline(PipelineState) {
+    init() {
+        PipelineState {
+            jobs: queue::Queue::empty(),
+            results: r2::R2::empty(),
+            processed: {},
+        }
+    }
+
+    action submit(self, job: JobId) {
+        require !(job in self.processed) && !self.jobs.has_pending(job);
+        PipelineState {
+            ..self,
+            jobs: self.jobs.enqueue(job),
+        }
+    }
+
+    // Idempotent consumer: tolerates Cloudflare Queue at-least-once redelivery!
+    action complete(self, job: JobId, output: Output) {
+        require self.jobs.has_pending(job);
+        if job in self.processed {
+            PipelineState {
+                ..self,
+                jobs: self.jobs.mark_delivered(job),
+            }
+        } else {
+            PipelineState {
+                jobs: self.jobs.mark_delivered(job),
+                results: self.results.put_if_absent(job, output),
+                processed: self.processed | {job},
+            }
+        }
+    }
+
+    // Models Cloudflare Queues redelivering an already-delivered message.
+    action queue_redeliver(self, job: JobId) {
+        require job in self.jobs.delivered;
+        PipelineState {
+            ..self,
+            jobs: self.jobs.redeliver(job),
+        }
+    }
+
+    loop(self) {
+        any j: JobId {
+            self.submit(j),
+            any o: Output { self.complete(j, o) },
+            self.queue_redeliver(j),
+        }
+    }
+}
+
+struct JobApp {
+    pipeline: JobPipeline,
+}
+
+impl JobApp {
+    fn processed_has_r2_output(self) -> Bool {
+        all j: JobId {
+            (j in self.pipeline.processed) ==> self.pipeline.results.has(j)
+        }
+    }
+}
+
+model idempotent_queue {
+    type JobId = { j1, j2 };
+    type Output = { done };
+    init = JobApp::init;
+    next = JobApp::next;
+    invariants = [JobApp::processed_has_r2_output];
+    deadlock = false;
+}

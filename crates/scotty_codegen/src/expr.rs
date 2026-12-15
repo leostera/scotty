@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use scotty_ir::{Deployment, MemberKind};
+use scotty_ir::{CloudflareService, Deployment, MemberKind};
 use scotty_syntax::ast::ConstValue;
 use spock_syntax::ast as spock;
 
@@ -13,6 +13,10 @@ pub struct ExprCompiler<'a> {
     pub topo_fields: BTreeMap<String, (String, bool, Option<String>)>,
     /// Map from pool id type name (e.g. `"RM"`) -> topology field name (e.g. `"rms"`).
     pub id_type_to_field: BTreeMap<String, String>,
+    /// Map from Cloudflare state field name -> `(CloudflareService, env_binding)` for current actor/invariant.
+    pub cf_fields: BTreeMap<String, (CloudflareService, String)>,
+    /// Whether `__stepCtx` is available (true in actions/receive/local, false in init/invariants).
+    pub has_step_ctx: bool,
     /// Local variable names currently in scope (so they take precedence over variant names).
     pub locals: BTreeSet<String>,
     /// Whether `self` refers to the actor state or topology struct.
@@ -22,7 +26,7 @@ pub struct ExprCompiler<'a> {
 }
 
 impl<'a> ExprCompiler<'a> {
-    pub fn for_actor(dep: &'a Deployment) -> Self {
+    pub fn for_actor(dep: &'a Deployment, actor_name: &str, has_step_ctx: bool) -> Self {
         let mut topo_fields = BTreeMap::new();
         let mut id_type_to_field = BTreeMap::new();
         for m in &dep.summary.members {
@@ -39,10 +43,18 @@ impl<'a> ExprCompiler<'a> {
                 }
             }
         }
+        let mut cf_fields = BTreeMap::new();
+        for b in &dep.summary.cf_bindings {
+            if b.actor_name == actor_name {
+                cf_fields.insert(b.state_field.clone(), (b.service, b.env_binding.clone()));
+            }
+        }
         Self {
             dep,
             topo_fields,
             id_type_to_field,
+            cf_fields,
+            has_step_ctx,
             locals: BTreeSet::new(),
             self_expr: "self".to_string(),
             domains_expr: "__stepCtx.domains".to_string(),
@@ -50,7 +62,10 @@ impl<'a> ExprCompiler<'a> {
     }
 
     pub fn for_invariant(dep: &'a Deployment) -> Self {
-        let mut c = Self::for_actor(dep);
+        let mut c = Self::for_actor(dep, "", false);
+        for b in &dep.summary.cf_bindings {
+            c.cf_fields.insert(b.state_field.clone(), (b.service, b.env_binding.clone()));
+        }
         c.domains_expr = "__domains".to_string();
         c
     }
@@ -62,6 +77,8 @@ impl<'a> ExprCompiler<'a> {
             dep: self.dep,
             topo_fields: self.topo_fields.clone(),
             id_type_to_field: self.id_type_to_field.clone(),
+            cf_fields: self.cf_fields.clone(),
+            has_step_ctx: self.has_step_ctx,
             locals,
             self_expr: self.self_expr.clone(),
             domains_expr: self.domains_expr.clone(),
@@ -325,6 +342,17 @@ impl<'a> ExprCompiler<'a> {
             spock::ExprKind::Block(b) => self.compile_block_iife(b),
             spock::ExprKind::Call { callee, args } => {
                 if let spock::ExprKind::Path(p) = &callee.kind {
+                    if p.segments.len() >= 2 && p.last().text == "empty" && args.is_empty() {
+                        let ty = p.segments[p.segments.len() - 2].text.as_str();
+                        match ty {
+                            "R2" => return "__cfR2Empty()".to_string(),
+                            "KV" => return "__cfKVEmpty()".to_string(),
+                            "Queue" => return "__cfQueueEmpty()".to_string(),
+                            "Alarm" => return "__cfAlarmEmpty()".to_string(),
+                            "D1" => return "__cfD1Empty()".to_string(),
+                            _ => {}
+                        }
+                    }
                     let name = &p.last().text;
                     if self.dep.payload_variants.contains_key(name) {
                         let arg_list = args
@@ -345,6 +373,18 @@ impl<'a> ExprCompiler<'a> {
             spock::ExprKind::Method { receiver, method, args } => {
                 let r = self.compile_expr(receiver);
                 let a = args.iter().map(|arg| self.compile_expr(&arg.value)).collect::<Vec<_>>();
+                if let Some((svc, binding)) = self.classify_cf_receiver(receiver) {
+                    let ctx_arg = if self.has_step_ctx { "__stepCtx" } else { "null" };
+                    let b_arg = if binding.is_empty() {
+                        "null".to_string()
+                    } else {
+                        js_str(&binding)
+                    };
+                    if let Some(js) = compile_cf_method(svc, &r, &method.text, &a, ctx_arg, &b_arg)
+                    {
+                        return js;
+                    }
+                }
                 match method.text.as_str() {
                     "contains" => format!("__setHas({r}, {})", a.first().map(String::as_str).unwrap_or("undefined")),
                     "contains_key" => format!(
@@ -352,7 +392,11 @@ impl<'a> ExprCompiler<'a> {
                         a.first().map(String::as_str).unwrap_or("undefined")
                     ),
                     "insert" => format!("__setUnion({r}, [{}])", a.first().map(String::as_str).unwrap_or("undefined")),
-                    "remove" => format!("__setDiff({r}, [{}])", a.first().map(String::as_str).unwrap_or("undefined")),
+                    "remove" => format!(
+                        "(Array.isArray({r}) ? __setDiff({r}, [{}]) : (() => {{ const __m = {{ ...({r}) }}; delete __m[String({})]; return __m; }})())",
+                        a.first().map(String::as_str).unwrap_or("undefined"),
+                        a.first().map(String::as_str).unwrap_or("undefined"),
+                    ),
                     "len" => format!("({r}).length"),
                     "is_empty" => format!("(({r}).length === 0)"),
                     "keys" => format!("Object.keys({r})"),
@@ -418,6 +462,74 @@ impl<'a> ExprCompiler<'a> {
             }
         }
     }
+
+    fn classify_cf_receiver(&self, receiver: &spock::Expr) -> Option<(CloudflareService, String)> {
+        match &receiver.kind {
+            spock::ExprKind::Field { field, .. } => self.cf_fields.get(&field.text).cloned(),
+            spock::ExprKind::Call { callee, .. } => {
+                if let spock::ExprKind::Path(p) = &callee.kind
+                    && p.segments.len() >= 2
+                {
+                    let ty = p.segments[p.segments.len() - 2].text.as_str();
+                    let svc = match ty {
+                        "R2" => Some(CloudflareService::R2),
+                        "KV" => Some(CloudflareService::Kv),
+                        "Queue" => Some(CloudflareService::Queue),
+                        "Alarm" => Some(CloudflareService::Alarm),
+                        "D1" => Some(CloudflareService::D1),
+                        _ => None,
+                    }?;
+                    return Some((svc, String::new()));
+                }
+                None
+            }
+            spock::ExprKind::Method { receiver: inner, .. } => self.classify_cf_receiver(inner),
+            _ => None,
+        }
+    }
+}
+
+fn compile_cf_method(
+    svc: CloudflareService,
+    r: &str,
+    method: &str,
+    a: &[String],
+    ctx_arg: &str,
+    b_arg: &str,
+) -> Option<String> {
+    let a0 = a.first().map(String::as_str).unwrap_or("undefined");
+    let a1 = a.get(1).map(String::as_str).unwrap_or("undefined");
+    let js = match (svc, method) {
+        (CloudflareService::R2, "has") => format!("__cfR2Has({r}, {a0})"),
+        (CloudflareService::R2, "put") => format!("__cfR2Put({r}, {a0}, {a1}, {ctx_arg}, {b_arg})"),
+        (CloudflareService::R2, "put_if_absent") => {
+            format!("__cfR2PutIfAbsent({r}, {a0}, {a1}, {ctx_arg}, {b_arg})")
+        }
+        (CloudflareService::R2, "delete") => format!("__cfR2Delete({r}, {a0}, {ctx_arg}, {b_arg})"),
+        (CloudflareService::Kv, "has_committed") => format!("__cfKVHasCommitted({r}, {a0})"),
+        (CloudflareService::Kv, "has_cached") => format!("__cfKVHasCached({r}, {a0})"),
+        (CloudflareService::Kv, "put") => format!("__cfKVPut({r}, {a0}, {a1}, {ctx_arg}, {b_arg})"),
+        (CloudflareService::Kv, "delete") => format!("__cfKVDelete({r}, {a0}, {ctx_arg}, {b_arg})"),
+        (CloudflareService::Kv, "sync_key") => format!("__cfKVSyncKey({r}, {a0})"),
+        (CloudflareService::Kv, "evict_cache") => format!("__cfKVEvictCache({r}, {a0})"),
+        (CloudflareService::Queue, "enqueue") => {
+            format!("__cfQueueEnqueue({r}, {a0}, {ctx_arg}, {b_arg})")
+        }
+        (CloudflareService::Queue, "has_pending") => format!("__cfQueueHasPending({r}, {a0})"),
+        (CloudflareService::Queue, "mark_delivered") => format!("__cfQueueMarkDelivered({r}, {a0})"),
+        (CloudflareService::Queue, "redeliver") => format!("__cfQueueRedeliver({r}, {a0})"),
+        (CloudflareService::Alarm, "is_scheduled") => format!("__cfAlarmIsScheduled({r})"),
+        (CloudflareService::Alarm, "set") => format!("__cfAlarmSet({r}, {ctx_arg}, {b_arg})"),
+        (CloudflareService::Alarm, "cancel") => format!("__cfAlarmCancel({r}, {ctx_arg}, {b_arg})"),
+        (CloudflareService::Alarm, "fire") => format!("__cfAlarmFire({r})"),
+        (CloudflareService::D1, "has") => format!("__cfD1Has({r}, {a0})"),
+        (CloudflareService::D1, "upsert") => {
+            format!("__cfD1Upsert({r}, {a0}, {a1}, {ctx_arg}, {b_arg})")
+        }
+        (CloudflareService::D1, "delete") => format!("__cfD1Delete({r}, {a0}, {ctx_arg}, {b_arg})"),
+        _ => return None,
+    };
+    Some(js)
 }
 
 /// Extracted runtime handlers from an actor's `loop(self)` body.

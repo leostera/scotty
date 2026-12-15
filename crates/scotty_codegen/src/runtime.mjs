@@ -90,6 +90,125 @@ export function __msgArgs(msg) {
   return [];
 }
 
+// ---------------------------------------------------------------------------
+// Cloudflare Standard Library (`use cloudflare::*`) Runtime & Effect Helpers
+// ---------------------------------------------------------------------------
+
+export function __cfR2Empty() {
+  return { objects: {} };
+}
+export function __cfR2Has(r2, k) {
+  return Object.prototype.hasOwnProperty.call(r2.objects || {}, String(k));
+}
+export function __cfR2Put(r2, k, v, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("r2", binding, "put", [String(k), v]);
+  return { objects: { ...(r2.objects || {}), [String(k)]: v } };
+}
+export function __cfR2PutIfAbsent(r2, k, v, stepCtx, binding) {
+  if (__cfR2Has(r2, k)) return r2;
+  if (stepCtx && binding) stepCtx.cfEffect("r2", binding, "put_if_absent", [String(k), v]);
+  return { objects: { ...(r2.objects || {}), [String(k)]: v } };
+}
+export function __cfR2Delete(r2, k, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("r2", binding, "delete", [String(k)]);
+  const next = { ...(r2.objects || {}) };
+  delete next[String(k)];
+  return { objects: next };
+}
+
+export function __cfKVEmpty() {
+  return { committed: {}, cached: {} };
+}
+export function __cfKVHasCommitted(kv, k) {
+  return Object.prototype.hasOwnProperty.call(kv.committed || {}, String(k));
+}
+export function __cfKVHasCached(kv, k) {
+  return Object.prototype.hasOwnProperty.call(kv.cached || {}, String(k));
+}
+export function __cfKVPut(kv, k, v, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("kv", binding, "put", [String(k), v]);
+  return {
+    committed: { ...(kv.committed || {}), [String(k)]: v },
+    cached: { ...(kv.cached || {}) },
+  };
+}
+export function __cfKVDelete(kv, k, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("kv", binding, "delete", [String(k)]);
+  const nextCommitted = { ...(kv.committed || {}) };
+  delete nextCommitted[String(k)];
+  return { committed: nextCommitted, cached: { ...(kv.cached || {}) } };
+}
+export function __cfKVSyncKey(kv, k) {
+  const nextCached = { ...(kv.cached || {}) };
+  if (__cfKVHasCommitted(kv, k)) {
+    nextCached[String(k)] = kv.committed[String(k)];
+  } else {
+    delete nextCached[String(k)];
+  }
+  return { committed: { ...(kv.committed || {}) }, cached: nextCached };
+}
+export function __cfKVEvictCache(kv, k) {
+  const nextCached = { ...(kv.cached || {}) };
+  delete nextCached[String(k)];
+  return { committed: { ...(kv.committed || {}) }, cached: nextCached };
+}
+
+export function __cfQueueEmpty() {
+  return { pending: [], delivered: [] };
+}
+export function __cfQueueEnqueue(q, m, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("queue", binding, "send", [m]);
+  return { pending: __setUnion(q.pending || [], [m]), delivered: q.delivered || [] };
+}
+export function __cfQueueHasPending(q, m) {
+  return __setHas(q.pending || [], m);
+}
+export function __cfQueueMarkDelivered(q, m) {
+  return {
+    pending: __setDiff(q.pending || [], [m]),
+    delivered: __setUnion(q.delivered || [], [m]),
+  };
+}
+export function __cfQueueRedeliver(q, m) {
+  if (!__setHas(q.delivered || [], m)) return q;
+  return { pending: __setUnion(q.pending || [], [m]), delivered: q.delivered || [] };
+}
+
+export function __cfAlarmEmpty() {
+  return { scheduled: false, fired: 0 };
+}
+export function __cfAlarmIsScheduled(a) {
+  return Boolean(a && a.scheduled);
+}
+export function __cfAlarmSet(a, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("alarm", binding, "set", []);
+  return { scheduled: true, fired: (a && a.fired) || 0 };
+}
+export function __cfAlarmCancel(a, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("alarm", binding, "cancel", []);
+  return { scheduled: false, fired: (a && a.fired) || 0 };
+}
+export function __cfAlarmFire(a) {
+  return { scheduled: false, fired: ((a && a.fired) || 0) + 1 };
+}
+
+export function __cfD1Empty() {
+  return { rows: {} };
+}
+export function __cfD1Has(d1, k) {
+  return Object.prototype.hasOwnProperty.call(d1.rows || {}, String(k));
+}
+export function __cfD1Upsert(d1, k, v, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("d1", binding, "upsert", [String(k), v]);
+  return { rows: { ...(d1.rows || {}), [String(k)]: v } };
+}
+export function __cfD1Delete(d1, k, stepCtx, binding) {
+  if (stepCtx && binding) stepCtx.cfEffect("d1", binding, "delete", [String(k)]);
+  const next = { ...(d1.rows || {}) };
+  delete next[String(k)];
+  return { rows: next };
+}
+
 /**
  * Adapter around Cloudflare DO SQLite (`ctx.storage.sql`) or SimSql.
  */
@@ -322,6 +441,13 @@ export class ScottyDurableObject {
           sends.push({ targetField, targetKey: m, msg });
         }
       },
+      cfEffect: (service, binding, op, args) => {
+        sends.push({
+          targetField: `__cf:${service}:${binding}`,
+          targetKey: null,
+          msg: { op, args },
+        });
+      },
       sends,
     };
   }
@@ -395,6 +521,14 @@ export class ScottyDurableObject {
     if (!fn) {
       return { ok: false, status: 404, error: `unknown action ${actionName}` };
     }
+    const paramTypes = (this.spec.actionParamTypes && this.spec.actionParamTypes[actionName]) || [];
+    const coercedArgs = args.map((val, idx) => {
+      if (paramTypes[idx] === "Int" || paramTypes[idx] === "Nat") {
+        const n = Number(val);
+        return Number.isFinite(n) ? Math.trunc(n) : val;
+      }
+      return val;
+    });
     const prevState = this._loadState();
     if (this._isDone(prevState)) {
       return { ok: false, status: 409, error: "actor already done", state: prevState };
@@ -403,7 +537,7 @@ export class ScottyDurableObject {
     const stepCtx = this._makeStepCtx(meta);
     let nextState;
     try {
-      nextState = fn(prevState, args, stepCtx);
+      nextState = fn(prevState, coercedArgs, stepCtx);
     } catch (err) {
       if (err instanceof RequireError) {
         return { ok: false, status: 409, error: err.message, state: prevState };
@@ -411,7 +545,7 @@ export class ScottyDurableObject {
       throw err;
     }
     this._commitTransition(`action:${actionName}`, prevState, nextState, stepCtx.sends, null, null);
-    await this._runAfterHook(actionName, nextState, args);
+    await this._runAfterHook(actionName, nextState, coercedArgs);
     await this._postCommit();
     const finalState = this._loadState();
     const finalDone = this._isDone(finalState);
@@ -420,7 +554,7 @@ export class ScottyDurableObject {
         type: "event",
         actor: this.spec.actorName,
         action: actionName,
-        args,
+        args: coercedArgs,
         state: finalState,
         done: finalDone,
       });
@@ -707,10 +841,81 @@ export class ScottyDurableObject {
     }
   }
 
+  async _execCfEffect(service, binding, op, args, scopeId) {
+    if (service === "alarm") {
+      if (op === "set" && typeof this.ctx.storage.setAlarm === "function") {
+        const ms =
+          this.spec.timeouts && this.spec.timeouts.length > 0
+            ? Math.min(...this.spec.timeouts.map((t) => t.durationMs))
+            : 60_000;
+        await this.ctx.storage.setAlarm(Date.now() + ms);
+      } else if (op === "cancel" && typeof this.ctx.storage.deleteAlarm === "function") {
+        await this.ctx.storage.deleteAlarm();
+      }
+      return true;
+    }
+    const target = this.env[binding];
+    if (!target) return true;
+    const scopedKey = (k) => `${scopeId}/${String(k)}`;
+    if (service === "r2") {
+      if (op === "put") {
+        await target.put(scopedKey(args[0]), JSON.stringify(args[1]));
+      } else if (op === "put_if_absent") {
+        await target.put(scopedKey(args[0]), JSON.stringify(args[1]), {
+          onlyIf: { etagDoesNotMatch: "*" },
+        });
+      } else if (op === "delete") {
+        await target.delete(scopedKey(args[0]));
+      }
+      return true;
+    }
+    if (service === "kv") {
+      if (op === "put") {
+        await target.put(scopedKey(args[0]), JSON.stringify(args[1]));
+      } else if (op === "delete") {
+        await target.delete(scopedKey(args[0]));
+      }
+      return true;
+    }
+    if (service === "queue") {
+      if (op === "send") {
+        await target.send({ scopeId, msg: args[0] });
+      }
+      return true;
+    }
+    if (service === "d1") {
+      if (op === "upsert" && typeof target.prepare === "function") {
+        await target
+          .prepare("CREATE TABLE IF NOT EXISTS _scotty_d1 (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+          .run();
+        await target
+          .prepare("INSERT OR REPLACE INTO _scotty_d1 (k, v) VALUES (?, ?)")
+          .bind(scopedKey(args[0]), JSON.stringify(args[1]))
+          .run();
+      } else if (op === "delete" && typeof target.prepare === "function") {
+        await target.prepare("DELETE FROM _scotty_d1 WHERE k = ?").bind(scopedKey(args[0])).run();
+      }
+      return true;
+    }
+    return true;
+  }
+
   async flushOutbox() {
     const items = this.store.outboxList();
     const meta = this._meta();
     for (const item of items) {
+      if (typeof item.targetField === "string" && item.targetField.startsWith("__cf:")) {
+        const [, service, binding] = item.targetField.split(":");
+        try {
+          await this._execCfEffect(service, binding, item.msg.op, item.msg.args || [], meta.scopeId);
+          this.store.outboxRemove(item.seq);
+        } catch {
+          if (typeof this.ctx.storage.setAlarm === "function") {
+            await this.ctx.storage.setAlarm(Date.now() + 1000);
+          }
+        }
+        continue;
+      }
       const targetSpec = this.spec.topology[item.targetField];
       if (!targetSpec) continue;
       const ns = this.env[targetSpec.doBinding];
@@ -920,6 +1125,10 @@ class SimStorage {
   async setAlarm(ts) {
     this.alarmAt = ts;
   }
+
+  async deleteAlarm() {
+    this.alarmAt = null;
+  }
 }
 
 class SimWebSocket {
@@ -959,11 +1168,12 @@ class SimWebSocketPair {
 }
 
 export class ScottySim {
-  constructor({ classes, topology, invariants, domainSamples, faults = {}, seed = 1, manualFlush = true, bypassAccess = true }) {
+  constructor({ classes, topology, invariants, domainSamples, cfBindings = [], faults = {}, seed = 1, manualFlush = true, bypassAccess = true }) {
     this.classes = classes;
     this.topology = topology;
     this.invariants = invariants;
     this.domainSamples = domainSamples;
+    this.cfBindings = cfBindings;
     this.faults = faults;
     this.manualFlush = manualFlush;
     this.bypassAccess = bypassAccess;
@@ -971,6 +1181,7 @@ export class ScottySim {
     this.seed = seed;
     this.storages = new Map();
     this.instances = new Map();
+    this.cfState = { r2: {}, kv: {}, queue: {}, d1: {} };
     this.network = []; // in-flight packets for fault injection
     this.env = this._makeEnv();
   }
@@ -982,6 +1193,51 @@ export class ScottySim {
       __SCOTTY_BYPASS_ACCESS: this.bypassAccess,
       __SCOTTY_SIM_WS_PAIR: SimWebSocketPair,
     };
+    for (const b of this.cfBindings) {
+      if (b.service === "r2") {
+        const store = (this.cfState.r2[b.envBinding] = new Map());
+        env[b.envBinding] = {
+          async put(k, v, opts) {
+            if (opts?.onlyIf?.etagDoesNotMatch === "*" && store.has(k)) return null;
+            store.set(k, v);
+            return { key: k };
+          },
+          async get(k) {
+            return store.has(k) ? { text: async () => store.get(k), json: async () => JSON.parse(store.get(k)) } : null;
+          },
+          async delete(k) {
+            store.delete(k);
+          },
+        };
+      } else if (b.service === "kv") {
+        const store = (this.cfState.kv[b.envBinding] = new Map());
+        env[b.envBinding] = {
+          async put(k, v) { store.set(k, v); },
+          async get(k) { return store.has(k) ? store.get(k) : null; },
+          async delete(k) { store.delete(k); },
+        };
+      } else if (b.service === "queue") {
+        const list = (this.cfState.queue[b.envBinding] = []);
+        env[b.envBinding] = {
+          async send(msg) { list.push(msg); },
+        };
+      } else if (b.service === "d1") {
+        const store = (this.cfState.d1[b.envBinding] = new Map());
+        env[b.envBinding] = {
+          prepare(sql) {
+            let bound = [];
+            return {
+              bind(...args) { bound = args; return this; },
+              async run() {
+                if (sql.includes("INSERT OR REPLACE")) store.set(bound[0], bound[1]);
+                else if (sql.includes("DELETE")) store.delete(bound[0]);
+                return { success: true };
+              },
+            };
+          },
+        };
+      }
+    }
     for (const [binding, ActorClass] of Object.entries(this.classes)) {
       env[binding] = {
         idFromName(name) {
@@ -1144,6 +1400,12 @@ export class ScottySim {
         const ActorClass = this.classes[a.spec.doBinding];
         const inst = this._getInstance(a.spec.doBinding, ActorClass, a.id);
         for (const out of inst.store.outboxList()) {
+          if (typeof out.targetField === "string" && out.targetField.startsWith("__cf:")) {
+            const [, service, binding] = out.targetField.split(":");
+            await inst._execCfEffect(service, binding, out.msg.op, out.msg.args || [], scopeId);
+            inst.store.outboxRemove(out.seq);
+            continue;
+          }
           this.network.push({
             fromId: a.id,
             outSeq: out.seq,
@@ -1206,6 +1468,9 @@ export class ScottySim {
           const act = actionNames[this.rng.int(actionNames.length)];
           const paramTypes = (inst.spec.actionParamTypes && inst.spec.actionParamTypes[act]) || [];
           const args = paramTypes.map((ty) => {
+            if (ty === "Int" || ty === "Nat") {
+              return (this.rng.int(5) + 1) * 10;
+            }
             const vals = this.domainSamples[ty] || ["u1"];
             return vals[this.rng.int(vals.length)];
           });

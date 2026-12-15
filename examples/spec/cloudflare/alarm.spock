@@ -1,0 +1,31 @@
+// Cloudflare Durable Object Alarm standard model (single-slot durable timer).
+// Calling `set()` schedules or replaces the single alarm slot for the DO.
+// Scotty recognizes `cloudflare::alarm::Alarm` fields and compiles `set`/`cancel`
+// to `ctx.storage.setAlarm(...)` / `ctx.storage.deleteAlarm()`.
+
+struct Alarm {
+    scheduled: Bool,
+    fired: Int,
+}
+
+impl Alarm {
+    fn empty() -> Alarm {
+        Alarm { scheduled: false, fired: 0 }
+    }
+
+    fn is_scheduled(self) -> Bool {
+        self.scheduled
+    }
+
+    fn set(self) -> Alarm {
+        Alarm { scheduled: true, fired: self.fired }
+    }
+
+    fn cancel(self) -> Alarm {
+        Alarm { scheduled: false, fired: self.fired }
+    }
+
+    fn fire(self) -> Alarm {
+        Alarm { scheduled: false, fired: self.fired + 1 }
+    }
+}
