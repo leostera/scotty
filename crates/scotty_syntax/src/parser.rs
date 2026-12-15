@@ -190,7 +190,7 @@ impl Parser {
         self.expect(&Token::LBrace, "`{`")?;
 
         let mut domain = None;
-        let mut access = AccessPolicy::Required;
+        let mut access = AccessPolicy::None;
         let mut topology = None;
         let mut routes = Vec::new();
 

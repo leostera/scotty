@@ -278,16 +278,16 @@ fn deploy_dry_run_and_security_gates() {
         "error should explain workers_dev is disabled"
     );
 
-    // 2. Fail-closed on live deploy when Cloudflare Access cannot be verified.
-    // Pre-create empty node_modules so the test verifies Access check without network install.
+    // 2. Fail-closed on live deploy when Cloudflare Access cannot be verified (using two_phase.scotty which declares `access = required;`).
+    let tp_scotty = examples_dir().join("two_phase.scotty");
     let live_dir = tmp.path().join("live");
     std::fs::create_dir_all(live_dir.join("node_modules")).unwrap();
     let no_access = Command::new(scotty_bin())
         .args([
             "deploy",
-            scotty_file.to_str().unwrap(),
+            tp_scotty.to_str().unwrap(),
             "--domain",
-            "chat.example.com",
+            "tx.example.com",
             "--out",
             live_dir.to_str().unwrap(),
             "--skip-check",
@@ -406,4 +406,30 @@ fn generated_cli_works_for_chat_and_two_phase() {
     let v: serde_json::Value = serde_json::from_slice(&tp_out.stdout).unwrap();
     assert_eq!(v["status"], 200);
     assert_eq!(v["body"]["ok"], true);
+
+    // 3. Omitting `access = required;` disables Access gate in both Worker and generated CLI.
+    let open_dir = tempfile::tempdir().unwrap();
+    let open_spock = std::fs::read_to_string(examples_dir().join("chat.spock")).unwrap();
+    let open_scotty = std::fs::read_to_string(examples_dir().join("chat.scotty"))
+        .unwrap()
+        .replace("    access = required;\n", "");
+    std::fs::write(open_dir.path().join("chat.spock"), open_spock).unwrap();
+    std::fs::write(open_dir.path().join("chat.scotty"), open_scotty).unwrap();
+    let open_out = open_dir.path().join("dist");
+    assert!(
+        Command::new(scotty_bin())
+            .args([
+                "build",
+                open_dir.path().join("chat.scotty").to_str().unwrap(),
+                "-o",
+                open_out.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let idx_js = std::fs::read_to_string(open_out.join("src/index.mjs")).unwrap();
+    assert!(!idx_js.contains("Cf-Access-Jwt-Assertion"), "Worker should not require Access when omitted");
+    let cli_js = std::fs::read_to_string(open_out.join("bin/cli.mjs")).unwrap();
+    assert!(cli_js.contains("\"accessRequired\": false"), "CLI should not require Access when omitted");
 }
