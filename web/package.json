@@ -1,0 +1,28 @@
+{
+  "name": "scotty-apps",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "vite build",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "@cloudflare/kumo": "latest",
+    "@phosphor-icons/react": "^2.1.7",
+    "hono": "^4.11.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "latest",
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.5.2",
+    "cf": "latest",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^7.0.0"
+  }
+}
