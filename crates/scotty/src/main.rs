@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
 use scotty_ir::Deployment;
+use scotty_syntax::ast::DomainSpec;
 
 #[derive(Parser)]
 #[command(name = "scotty", version, about = "Compile Spock actor specs to Cloudflare Workers + Durable Objects")]
@@ -42,6 +43,9 @@ enum Cmd {
         /// Output directory for generated Workers + DO JS and `wrangler.jsonc`.
         #[arg(short, long, default_value = "dist")]
         out: PathBuf,
+        /// Optional custom domain to bake into `wrangler.jsonc` (`workers_dev` is always false).
+        #[arg(long)]
+        domain: Option<String>,
     },
     /// Run deterministic Durable Object simulation (evictions + network faults) on the compiled JS.
     Sim {
@@ -60,6 +64,35 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Verify, simulate, build, check Cloudflare Access, and deploy to Cloudflare Workers + DOs.
+    Deploy {
+        /// Path to the `.scotty` file.
+        file: PathBuf,
+        /// Custom domain (overrides literal or `env("...")` from `.scotty`; never uses workers.dev).
+        #[arg(long)]
+        domain: Option<String>,
+        /// Output build directory (defaults to `.scotty/deploy/<worker-name>`).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Path to the `spock` binary for preflight verification.
+        #[arg(long)]
+        spock_bin: Option<PathBuf>,
+        /// Run `spock check --cloud` during preflight.
+        #[arg(long)]
+        cloud: bool,
+        /// Number of DO-DST simulation seeds to run before deploying.
+        #[arg(long, default_value_t = 20)]
+        seeds: u32,
+        /// Skip `spock check` preflight.
+        #[arg(long)]
+        skip_check: bool,
+        /// Skip `scotty sim` preflight.
+        #[arg(long)]
+        skip_sim: bool,
+        /// Build and run `wrangler deploy --dry-run` without pushing live.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -67,10 +100,31 @@ fn main() -> ExitCode {
     match cli.command {
         Cmd::Inspect { file, json } => cmd_inspect(&file, json),
         Cmd::Check { file, spock_bin, cloud } => cmd_check(&file, spock_bin.as_deref(), cloud),
-        Cmd::Build { file, out } => cmd_build(&file, &out),
+        Cmd::Build { file, out, domain } => cmd_build(&file, &out, domain.as_deref()),
         Cmd::Sim { file, seeds, max_steps, faults, json } => {
             cmd_sim(&file, seeds, max_steps, &faults, json)
         }
+        Cmd::Deploy {
+            file,
+            domain,
+            out,
+            spock_bin,
+            cloud,
+            seeds,
+            skip_check,
+            skip_sim,
+            dry_run,
+        } => cmd_deploy(
+            &file,
+            domain.as_deref(),
+            out.as_deref(),
+            spock_bin.as_deref(),
+            cloud,
+            seeds,
+            skip_check,
+            skip_sim,
+            dry_run,
+        ),
     }
 }
 
@@ -121,8 +175,13 @@ fn cmd_inspect(file: &Path, json: bool) -> ExitCode {
             .get(&m.actor_name)
             .map(|a| a.messages.keys().cloned().collect::<Vec<_>>().join(", "))
             .unwrap_or_default();
+        let bcasts = if m.broadcasts.is_empty() {
+            String::new()
+        } else {
+            format!(", broadcast=[{}]", m.broadcasts.join(", "))
+        };
         println!(
-            "    - {} -> DO {} (binding: {}, {:?}, state={:?}, recv=[{}])",
+            "    - {} -> DO {} (binding: {}, {:?}, state={:?}, recv=[{}]{bcasts})",
             m.field_name, m.actor_name, m.do_binding, m.kind, m.state_storage, msgs
         );
     }
@@ -177,11 +236,12 @@ fn cmd_check(file: &Path, spock_bin: Option<&Path>, cloud: bool) -> ExitCode {
     }
 }
 
-fn cmd_build(file: &Path, out: &Path) -> ExitCode {
+fn cmd_build(file: &Path, out: &Path, domain_override: Option<&str>) -> ExitCode {
     let Some(dep) = load_or_report(file) else {
         return ExitCode::FAILURE;
     };
-    let bundle = match scotty_codegen::generate(&dep) {
+    let resolved = resolve_domain_optional(&dep, domain_override);
+    let bundle = match scotty_codegen::generate_with_domain(&dep, resolved.as_deref()) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: codegen failed: {e}");
@@ -197,6 +257,197 @@ fn cmd_build(file: &Path, out: &Path) -> ExitCode {
         println!("  {}", out.join(rel).display());
     }
     ExitCode::SUCCESS
+}
+
+fn resolve_domain_optional(dep: &Deployment, override_domain: Option<&str>) -> Option<String> {
+    if let Some(d) = override_domain {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    match &dep.summary.domain {
+        Some(DomainSpec::Literal(d, _)) if !d.trim().is_empty() => Some(d.trim().to_string()),
+        Some(DomainSpec::Env(var, _)) => {
+            std::env::var(var).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_deploy(
+    file: &Path,
+    domain_override: Option<&str>,
+    out_override: Option<&Path>,
+    spock_bin: Option<&Path>,
+    cloud: bool,
+    seeds: u32,
+    skip_check: bool,
+    skip_sim: bool,
+    dry_run: bool,
+) -> ExitCode {
+    let Some(dep) = load_or_report(file) else {
+        return ExitCode::FAILURE;
+    };
+
+    // 1. Fail-closed custom domain resolution (workers_dev is never enabled).
+    let Some(domain) = resolve_domain_optional(&dep, domain_override) else {
+        let hint = match &dep.summary.domain {
+            Some(DomainSpec::Env(var, _)) => format!("set `${var}` or pass `--domain <host>`"),
+            _ => "declare `domain = ...;` in `.scotty` or pass `--domain <host>`".to_string(),
+        };
+        eprintln!(
+            "error: cannot deploy `{}` without a custom domain (`workers_dev` is always disabled); {hint}",
+            dep.summary.app_name
+        );
+        return ExitCode::FAILURE;
+    };
+
+    // 2. Formal verification preflight (`spock check`).
+    if !skip_check {
+        println!("==> [1/4] spock check ({})", dep.spock_path.display());
+        if cmd_check(file, spock_bin, cloud) != ExitCode::SUCCESS {
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // 3. Deterministic DO-DST preflight (`scotty sim`).
+    if !skip_sim {
+        println!("==> [2/4] scotty sim ({seeds} seeds, drop/duplicate/reorder/crash)");
+        if cmd_sim(file, seeds, 80, "drop,duplicate,reorder,crash", false) != ExitCode::SUCCESS {
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // 4. Emit Workers + SQLite DO bundle with custom domain & workers_dev = false.
+    let out_dir = out_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".scotty/deploy").join(&dep.summary.worker_name));
+    println!("==> [3/4] scotty build -> {} (domain: {domain}, workers_dev=false)", out_dir.display());
+    let bundle = match scotty_codegen::generate_with_domain(&dep, Some(&domain)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: codegen failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = bundle.write_to(&out_dir) {
+        eprintln!("error: failed to write `{}`: {e}", out_dir.display());
+        return ExitCode::FAILURE;
+    }
+
+    // 5. Cloudflare Access verification gate (fail-closed for live deploys).
+    if dep.summary.access_required && !dry_run {
+        println!("==> [4/4] verifying Cloudflare Access application & policy for `{domain}`");
+        if let Err(reason) = verify_cloudflare_access(&domain) {
+            eprintln!("error: deployment halted (Cloudflare Access not verified): {reason}");
+            return ExitCode::FAILURE;
+        }
+    } else if dry_run {
+        println!("==> [4/4] dry-run: validating bundle with `wrangler deploy --dry-run`");
+    }
+
+    // 6. Invoke `wrangler deploy` (or `wrangler deploy --dry-run`).
+    let mut cmd = Command::new("wrangler");
+    cmd.arg("deploy");
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    cmd.current_dir(&out_dir);
+    match cmd.status() {
+        Ok(st) if st.success() => {
+            if dry_run {
+                println!(
+                    "ok  dry-run bundle valid for `{}` (domain: {domain}, access: {}, workers_dev: false)",
+                    dep.summary.worker_name,
+                    if dep.summary.access_required { "required" } else { "none" }
+                );
+            } else {
+                println!(
+                    "ok  deployed `{}` to https://{domain} (workers_dev: false)",
+                    dep.summary.worker_name
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(st) => {
+            eprintln!("error: `wrangler deploy` exited with {st}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("error: failed to invoke `wrangler`: {e} (install wrangler to deploy)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Fail-closed check that an active Cloudflare Access application + policy covers `domain`.
+fn verify_cloudflare_access(domain: &str) -> Result<(), String> {
+    let account_id = std::env::var("CLOUDFLARE_ACCOUNT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "set `$CLOUDFLARE_ACCOUNT_ID` and `$CLOUDFLARE_API_TOKEN` so scotty can verify an active Access application + policy before deploying".to_string()
+        })?;
+    let api_token = std::env::var("CLOUDFLARE_API_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "set `$CLOUDFLARE_API_TOKEN` (with Access: Apps and Policies Read) so scotty can verify an active Access application before deploying".to_string()
+        })?;
+
+    let js = r#"
+const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+const token = process.env.CLOUDFLARE_API_TOKEN;
+const target = process.argv[1].toLowerCase();
+const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/access/apps?per_page=100`;
+const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+if (!resp.ok) {
+  console.error(`Cloudflare Access API returned HTTP ${resp.status}`);
+  process.exit(2);
+}
+const data = await resp.json();
+if (!data.success || !Array.isArray(data.result)) {
+  console.error("Cloudflare Access API returned an unexpected payload");
+  process.exit(2);
+}
+const app = data.result.find((a) => {
+  const doms = [a.domain, ...(a.self_hosted_domains || [])].filter(Boolean).map((d) => String(d).toLowerCase());
+  return doms.some((d) => d === target || d.startsWith(`${target}/`));
+});
+if (!app) {
+  console.error(`no Cloudflare Access application found matching domain '${target}'`);
+  process.exit(3);
+}
+const polResp = await fetch(
+  `https://api.cloudflare.com/client/v4/accounts/${accountId}/access/apps/${app.id}/policies`,
+  { headers: { Authorization: `Bearer ${token}` } },
+);
+const polData = polResp.ok ? await polResp.json() : { result: [] };
+const policies = Array.isArray(polData.result) ? polData.result : [];
+if (policies.length === 0) {
+  console.error(`Access application '${app.name}' (${app.id}) for '${target}' has no active policies`);
+  process.exit(4);
+}
+console.log(JSON.stringify({ appId: app.id, name: app.name, policies: policies.length }));
+"#;
+
+    let out = Command::new("node")
+        .args(["--input-type=module", "-e", js, domain])
+        .env("CLOUDFLARE_ACCOUNT_ID", account_id)
+        .env("CLOUDFLARE_API_TOKEN", api_token)
+        .output()
+        .map_err(|e| format!("failed to run Access verification helper via node: {e}"))?;
+
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if msg.is_empty() { "Access API verification failed".to_string() } else { msg })
+    }
 }
 
 fn cmd_sim(file: &Path, seeds: u32, max_steps: u32, faults_csv: &str, json: bool) -> ExitCode {

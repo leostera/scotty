@@ -102,6 +102,7 @@ pub struct DurableObjectDecl {
     pub timeouts: Vec<TimeoutRule>,
     pub decide: Option<JsHook>,
     pub afters: Vec<AfterHook>,
+    pub broadcasts: Vec<Ident>,
     pub span: Span,
 }
 
@@ -141,6 +142,7 @@ pub enum HttpMethod {
     Post,
     Put,
     Delete,
+    Ws,
 }
 
 impl HttpMethod {
@@ -150,6 +152,7 @@ impl HttpMethod {
             HttpMethod::Post => "POST",
             HttpMethod::Put => "PUT",
             HttpMethod::Delete => "DELETE",
+            HttpMethod::Ws => "WS",
         }
     }
 }
@@ -176,6 +179,8 @@ pub enum RouteCall {
     Start { members_arg: Option<RouteArg> },
     /// `TwoPhase[tx_id].state()`
     State,
+    /// `Chat[room_id].room` or `TwoPhase[tx_id].rms[rm]` (WebSocket upgrade)
+    WebSocket { field: Ident, member_key: Option<RouteArg> },
     /// `TwoPhase[tx_id].tm.abort()` or `TwoPhase[tx_id].rms[rm].prepare()`
     ActorAction {
         field: Ident,

@@ -1,14 +1,15 @@
 type User;
+type MsgText;
 const MAX_MSGS: Int;
 
 struct RoomState {
     members: Set<User>,
-    msg_count: Int,
+    messages: Seq<(User, MsgText)>,
 }
 
 actor Room(RoomState) {
     init() {
-        RoomState { members: {}, msg_count: 0 }
+        RoomState { members: {}, messages: [] }
     }
 
     action join(self, user: User) {
@@ -21,9 +22,14 @@ actor Room(RoomState) {
         RoomState { ..self, members: self.members - {user} }
     }
 
-    action post(self, user: User) {
-        require user in self.members && self.msg_count < MAX_MSGS;
-        RoomState { ..self, msg_count: self.msg_count + 1 }
+    action post(self, user: User, text: MsgText) {
+        require user in self.members && self.messages.len() < MAX_MSGS;
+        RoomState { ..self, messages: self.messages ++ [(user, text)] }
+    }
+
+    action kick(self, user: User) {
+        require user in self.members;
+        RoomState { ..self, members: self.members - {user} }
     }
 
     loop(self) {
@@ -34,7 +40,10 @@ actor Room(RoomState) {
             any u: User {
                 self.join(u),
                 self.leave(u),
-                self.post(u),
+                self.kick(u),
+            },
+            any u: User, t: MsgText {
+                self.post(u, t),
             },
         }
     }
@@ -45,16 +54,17 @@ struct Chat {
 }
 
 impl Chat {
-    fn non_negative_messages(self) -> Bool {
-        self.room.msg_count >= 0 && self.room.msg_count <= MAX_MSGS
+    fn messages_bounded(self) -> Bool {
+        self.room.messages.len() <= MAX_MSGS
     }
 }
 
 model room_safe {
     type User = { ada, bea };
-    const MAX_MSGS = 3;
+    type MsgText = { hello };
+    const MAX_MSGS = 2;
     init = Chat::init;
     next = Chat::next;
-    invariants = [Chat::non_negative_messages];
+    invariants = [Chat::messages_bounded];
     deadlock = false;
 }

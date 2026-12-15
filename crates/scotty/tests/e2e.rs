@@ -166,7 +166,7 @@ fn build_and_sim_chat_room_e2e() {
         .unwrap();
     assert!(build_st.success());
 
-    // Verify require guard rejects posting before joining (409) and allows after joining (200).
+    // Verify HTTP routes + Hibernatable WebSockets + live broadcasts + DO eviction wakeup!
     let test_js = r#"
 import assert from "node:assert/strict";
 import worker, { ACTOR_CLASSES, TOPOLOGY, INVARIANTS } from "./src/index.mjs";
@@ -176,7 +176,7 @@ const sim = new ScottySim({
   classes: ACTOR_CLASSES,
   topology: TOPOLOGY,
   invariants: INVARIANTS,
-  domainSamples: { User: ["ada", "bea"] },
+  domainSamples: { User: ["ada", "bea"], MsgText: ["hello"] },
   seed: 7,
   manualFlush: false,
   bypassAccess: true,
@@ -184,31 +184,61 @@ const sim = new ScottySim({
 const env = sim.env;
 const headers = { "content-type": "application/json" };
 
-// Post before join must fail `require user in self.members` with 409!
+// 1. HTTP post before join must fail `require user in self.members` with 409!
 const badPost = await worker.fetch(
   new Request("https://chat.example.com/rooms/lobby/post", {
     method: "POST",
     headers,
-    body: JSON.stringify({ user: "ada" }),
+    body: JSON.stringify({ user: "ada", text: "hi" }),
   }),
   env,
 );
 assert.equal(badPost.status, 409);
 
-// Join -> 200, duplicate join -> 409, post -> 200 (msg_count == 1).
-assert.equal((await worker.fetch(new Request("https://chat.example.com/rooms/lobby/join", {
-  method: "POST", headers, body: JSON.stringify({ user: "ada" }),
-}), env)).status, 200);
-assert.equal((await worker.fetch(new Request("https://chat.example.com/rooms/lobby/join", {
-  method: "POST", headers, body: JSON.stringify({ user: "ada" }),
-}), env)).status, 409);
-const okPost = await worker.fetch(new Request("https://chat.example.com/rooms/lobby/post", {
-  method: "POST", headers, body: JSON.stringify({ user: "ada" }),
-}), env);
-assert.equal(okPost.status, 200);
-const postJson = await okPost.json();
-assert.equal(postJson.state.msg_count, 1);
-console.log("E2E_CHAT_OK");
+// 2. Two Hibernatable WebSocket clients connect to `lobby` -> both get initial snapshot.
+const wsAda = await sim.connectWs("lobby", "room");
+const wsBea = await sim.connectWs("lobby", "room");
+assert.equal(wsAda.messages().length, 1);
+assert.equal(wsAda.messages()[0].type, "snapshot");
+assert.deepEqual(wsAda.messages()[0].state.members, []);
+
+// 3. `ada` joins via WS -> ack to ada + live broadcast event to BOTH ada and bea!
+await wsAda.sendJson({ action: "join", user: "ada" });
+assert.ok(wsBea.messages().some((m) => m.type === "event" && m.action === "join" && m.state.members.includes("ada")));
+
+// 4. `bea` tries to post over WS before joining -> Spock `require` rejects with 409 error!
+await wsBea.sendJson({ action: "post", user: "bea", text: "sneaky" });
+const lastBea = wsBea.messages().at(-1);
+assert.equal(lastBea.type, "error");
+assert.equal(lastBea.status, 409);
+
+// 5. `bea` joins, `ada` posts "hello edge!" -> both clients receive broadcast with message tuple.
+await wsBea.sendJson({ action: "join", user: "bea" });
+await wsAda.sendJson({ action: "post", user: "ada", text: "hello edge!" });
+const postEvt = wsBea.messages().filter((m) => m.type === "event" && m.action === "post").at(-1);
+assert.deepEqual(postEvt.state.messages, [["ada", "hello edge!"]]);
+
+// 6. Simulate Cloudflare DO Hibernation/Eviction: drop Room DO from memory!
+for (const id of [...sim.instances.keys()]) {
+  sim.evict(id);
+}
+assert.equal(sim.instances.size, 0);
+
+// 7. `bea` posts over existing Hibernatable WS -> wakes DO from SQLite, appends msg #2, broadcasts to BOTH!
+await wsBea.sendJson({ action: "post", user: "bea", text: "survived eviction!" });
+const afterWake = wsAda.messages().filter((m) => m.type === "event" && m.action === "post").at(-1);
+assert.deepEqual(afterWake.state.messages, [
+  ["ada", "hello edge!"],
+  ["bea", "survived eviction!"],
+]);
+
+// 8. HTTP GET /rooms/lobby returns the persisted state.
+const snapResp = await worker.fetch(new Request("https://chat.example.com/rooms/lobby"), env);
+assert.equal(snapResp.status, 200);
+const snap = await snapResp.json();
+assert.equal(snap.room.state.messages.length, 2);
+
+console.log("E2E_CHAT_WS_OK");
 "#;
 
     let test_path = tmp.path().join("test_chat.mjs");
@@ -220,11 +250,81 @@ console.log("E2E_CHAT_OK");
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("E2E_CHAT_OK"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("E2E_CHAT_WS_OK"));
 
     let sim_out = Command::new(scotty_bin())
         .args(["sim", scotty_file.to_str().unwrap(), "--seeds", "25", "--json"])
         .output()
         .unwrap();
     assert!(sim_out.status.success());
+}
+
+#[test]
+fn deploy_dry_run_and_security_gates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scotty_file = examples_dir().join("chat.scotty");
+
+    // 1. Fail-closed without custom domain (workers_dev is never allowed).
+    let no_dom = Command::new(scotty_bin())
+        .args(["deploy", scotty_file.to_str().unwrap(), "--skip-check", "--skip-sim", "--dry-run"])
+        .env_remove("CHAT_DOMAIN")
+        .output()
+        .unwrap();
+    assert!(!no_dom.status.success(), "deploy must fail without a custom domain");
+    assert!(
+        String::from_utf8_lossy(&no_dom.stderr).contains("workers_dev"),
+        "error should explain workers_dev is disabled"
+    );
+
+    // 2. Fail-closed on live deploy when Cloudflare Access cannot be verified.
+    let no_access = Command::new(scotty_bin())
+        .args([
+            "deploy",
+            scotty_file.to_str().unwrap(),
+            "--domain",
+            "chat.example.com",
+            "--out",
+            tmp.path().join("live").to_str().unwrap(),
+            "--skip-check",
+            "--skip-sim",
+        ])
+        .env_remove("CLOUDFLARE_ACCOUNT_ID")
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!no_access.status.success(), "live deploy must halt when Access cannot be verified");
+    assert!(
+        String::from_utf8_lossy(&no_access.stderr).contains("Cloudflare Access not verified"),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_access.stderr)
+    );
+
+    // 3. Dry-run with custom domain: runs DO-DST + builds wrangler.jsonc + validates with real `wrangler deploy --dry-run`!
+    let dry_out_dir = tmp.path().join("dry");
+    let dry = Command::new(scotty_bin())
+        .args([
+            "deploy",
+            scotty_file.to_str().unwrap(),
+            "--domain",
+            "chat.example.com",
+            "--out",
+            dry_out_dir.to_str().unwrap(),
+            "--seeds",
+            "10",
+            "--skip-check",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "scotty deploy --dry-run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr),
+    );
+    let wrangler = std::fs::read_to_string(dry_out_dir.join("wrangler.jsonc")).unwrap();
+    assert!(wrangler.contains("\"workers_dev\": false"));
+    assert!(wrangler.contains("\"preview_urls\": false"));
+    assert!(wrangler.contains("\"pattern\": \"chat.example.com\""));
+    assert!(wrangler.contains("\"custom_domain\": true"));
 }

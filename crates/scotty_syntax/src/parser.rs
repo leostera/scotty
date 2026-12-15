@@ -62,6 +62,8 @@ impl Parser {
                     Token::KwTimeout => "timeout".to_string(),
                     Token::KwDecide => "decide".to_string(),
                     Token::KwAfter => "after".to_string(),
+                    Token::KwBroadcast => "broadcast".to_string(),
+                    Token::KwOn => "on".to_string(),
                     Token::KwFrom => "from".to_string(),
                     Token::KwAs => "as".to_string(),
                     Token::KwRoute => "route".to_string(),
@@ -394,6 +396,7 @@ impl Parser {
         let mut timeouts = Vec::new();
         let mut decide = None;
         let mut afters = Vec::new();
+        let mut broadcasts = Vec::new();
 
         while let Some(tok) = self.peek() {
             match tok {
@@ -443,10 +446,25 @@ impl Parser {
                     let a_end = self.expect(&Token::Semi, "`;`")?;
                     afters.push(AfterHook { action, hook, span: a_start.to(a_end) });
                 }
+                Token::KwBroadcast => {
+                    self.next();
+                    self.expect(&Token::KwOn, "`on`")?;
+                    self.expect(&Token::LBracket, "`[`")?;
+                    while self.peek() != Some(&Token::RBracket) {
+                        broadcasts.push(self.expect_ident("broadcast action name")?);
+                        if self.peek() == Some(&Token::Comma) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RBracket, "`]`")?;
+                    self.expect(&Token::Semi, "`;`")?;
+                }
                 other => {
                     return Err(ParseError {
                         message: format!(
-                            "unexpected token `{other:?}` inside `durable_object`; expected `state`, `auto`, `timeout`, `decide`, or `after`"
+                            "unexpected token `{other:?}` inside `durable_object`; expected `state`, `auto`, `timeout`, `decide`, `after`, or `broadcast`"
                         ),
                         span: self.peek_span(),
                     });
@@ -463,6 +481,7 @@ impl Parser {
             timeouts,
             decide,
             afters,
+            broadcasts,
             span: start.to(end),
         })
     }
@@ -515,6 +534,7 @@ impl Parser {
             "POST" => HttpMethod::Post,
             "PUT" => HttpMethod::Put,
             "DELETE" => HttpMethod::Delete,
+            "WS" => HttpMethod::Ws,
             other => {
                 return Err(ParseError {
                     message: format!("unsupported HTTP method `{other}`"),
@@ -524,12 +544,12 @@ impl Parser {
         };
         let (path, _) = self.expect_str("route path")?;
         self.expect(&Token::Arrow, "`->`")?;
-        let target = self.parse_route_target()?;
+        let target = self.parse_route_target(method)?;
         let end = self.expect(&Token::Semi, "`;`")?;
         Ok(RouteDecl { method, path, target, span: start.to(end) })
     }
 
-    fn parse_route_target(&mut self) -> Result<RouteTarget, ParseError> {
+    fn parse_route_target(&mut self, method: HttpMethod) -> Result<RouteTarget, ParseError> {
         let topology = self.expect_ident("topology name")?;
         let scope_arg = if self.peek() == Some(&Token::LBracket) {
             self.next();
@@ -565,10 +585,14 @@ impl Parser {
             } else {
                 None
             };
-            self.expect(&Token::Dot, "`.`")?;
-            let action = self.expect_ident("actor action name")?;
-            let args = self.parse_route_args()?;
-            RouteCall::ActorAction { field: first, member_key, action, args }
+            if method == HttpMethod::Ws && self.peek() != Some(&Token::Dot) {
+                RouteCall::WebSocket { field: first, member_key }
+            } else {
+                self.expect(&Token::Dot, "`.`")?;
+                let action = self.expect_ident("actor action name")?;
+                let args = self.parse_route_args()?;
+                RouteCall::ActorAction { field: first, member_key, action, args }
+            }
         };
 
         Ok(RouteTarget { topology, scope_arg, call })
@@ -638,6 +662,7 @@ mod tests {
         let src = include_str!("../../../examples/chat.scotty");
         let file = parse(src).expect("should parse chat.scotty");
         assert_eq!(file.const_bindings.len(), 1);
-        assert_eq!(file.app.routes.len(), 4);
+        assert_eq!(file.app.routes.len(), 6);
+        assert_eq!(file.app.topology.durable_objects[0].broadcasts.len(), 4);
     }
 }

@@ -36,6 +36,10 @@ pub enum Token {
     KwDecide,
     #[token("after")]
     KwAfter,
+    #[token("broadcast")]
+    KwBroadcast,
+    #[token("on")]
+    KwOn,
     #[token("from")]
     KwFrom,
     #[token("as")]

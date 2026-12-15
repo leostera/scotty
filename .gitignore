@@ -1,5 +1,6 @@
 /target
 /dist
+/.scotty
 **/*.log
 .DS_Store
 node_modules/

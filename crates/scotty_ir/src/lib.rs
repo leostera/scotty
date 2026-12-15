@@ -87,6 +87,7 @@ pub struct TopologyMember {
     pub timeouts: Vec<TimeoutRule>,
     pub decide_hook: Option<JsHook>,
     pub after_hooks: Vec<(String, JsHook)>,
+    pub broadcasts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -443,6 +444,16 @@ pub fn link(
                     });
                 }
             }
+            for bcast in &do_decl.broadcasts {
+                if !actor_summary.actions.contains(&bcast.text) {
+                    errors.push(Diagnostic {
+                        message: format!(
+                            "`broadcast on [{}]` on `{}` does not match any `action` on `actor {}`",
+                            bcast.text, do_decl.field.text, do_decl.actor.text
+                        ),
+                    });
+                }
+            }
         }
 
         members.push(TopologyMember {
@@ -459,6 +470,7 @@ pub fn link(
                 .iter()
                 .map(|a| (a.action.text.clone(), a.hook.clone()))
                 .collect(),
+            broadcasts: do_decl.broadcasts.iter().map(|b| b.text.clone()).collect(),
         });
     }
 
@@ -495,38 +507,51 @@ pub fn link(
                 ),
             });
         }
-        if let RouteCall::ActorAction { field, action, args, .. } = &r.target.call {
-            if let Some((actor_name, _)) = topo_fields.get(&field.text) {
-                if let Some(actor_summary) = actors.get(actor_name)
-                    && !actor_summary.actions.contains(&action.text)
-                {
+        match &r.target.call {
+            RouteCall::WebSocket { field, .. } => {
+                if !topo_fields.contains_key(&field.text) {
                     errors.push(Diagnostic {
                         message: format!(
-                            "route `{}` calls `{}.{}`, which is not an `action` on `actor {actor_name}`",
-                            r.path, field.text, action.text
-                        ),
-                    });
-                }
-            } else {
-                errors.push(Diagnostic {
-                    message: format!(
-                        "route `{}` references unknown topology field `{}`",
-                        r.path, field.text
-                    ),
-                });
-            }
-            for arg in args {
-                if let RouteArg::Param(p) = arg
-                    && !path_params.contains(&p.text)
-                {
-                    errors.push(Diagnostic {
-                        message: format!(
-                            "route `{}` references path param `{}` which is not in `{}`",
-                            r.path, p.text, r.path
+                            "WebSocket route `{}` references unknown topology field `{}`",
+                            r.path, field.text
                         ),
                     });
                 }
             }
+            RouteCall::ActorAction { field, action, args, .. } => {
+                if let Some((actor_name, _)) = topo_fields.get(&field.text) {
+                    if let Some(actor_summary) = actors.get(actor_name)
+                        && !actor_summary.actions.contains(&action.text)
+                    {
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "route `{}` calls `{}.{}`, which is not an `action` on `actor {actor_name}`",
+                                r.path, field.text, action.text
+                            ),
+                        });
+                    }
+                } else {
+                    errors.push(Diagnostic {
+                        message: format!(
+                            "route `{}` references unknown topology field `{}`",
+                            r.path, field.text
+                        ),
+                    });
+                }
+                for arg in args {
+                    if let RouteArg::Param(p) = arg
+                        && !path_params.contains(&p.text)
+                    {
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "route `{}` references path param `{}` which is not in `{}`",
+                                r.path, p.text, r.path
+                            ),
+                        });
+                    }
+                }
+            }
+            RouteCall::Start { .. } | RouteCall::State => {}
         }
         routes.push(RouteSpec {
             method: r.method,
@@ -807,7 +832,8 @@ mod tests {
         let dep = load_deployment(&path).expect("chat.scotty should link cleanly");
         assert_eq!(dep.summary.worker_name, "chat-app");
         assert_eq!(dep.summary.members.len(), 1);
-        assert_eq!(dep.summary.invariants, vec!["non_negative_messages"]);
+        assert_eq!(dep.summary.members[0].broadcasts, vec!["join", "leave", "post", "kick"]);
+        assert_eq!(dep.summary.invariants, vec!["messages_bounded"]);
     }
 
     #[test]

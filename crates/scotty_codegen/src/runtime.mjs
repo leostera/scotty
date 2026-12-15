@@ -413,7 +413,118 @@ export class ScottyDurableObject {
     this._commitTransition(`action:${actionName}`, prevState, nextState, stepCtx.sends, null, null);
     await this._runAfterHook(actionName, nextState, args);
     await this._postCommit();
-    return { ok: true, status: 200, state: this._loadState(), done: this._isDone(this._loadState()) };
+    const finalState = this._loadState();
+    const finalDone = this._isDone(finalState);
+    if (this.spec.broadcasts && this.spec.broadcasts.includes(actionName)) {
+      this.broadcast({
+        type: "event",
+        actor: this.spec.actorName,
+        action: actionName,
+        args,
+        state: finalState,
+        done: finalDone,
+      });
+    }
+    return { ok: true, status: 200, state: finalState, done: finalDone };
+  }
+
+  _getOpenWebSockets() {
+    if (typeof this.ctx.getWebSockets === "function") {
+      return this.ctx.getWebSockets();
+    }
+    return [];
+  }
+
+  broadcast(payload) {
+    const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+    for (const ws of this._getOpenWebSockets()) {
+      try {
+        ws.send(text);
+      } catch {
+        // Ignore sockets closed between hibernation turns.
+      }
+    }
+  }
+
+  async handleWebSocket(request) {
+    const upgrade = request.headers.get("Upgrade") || request.headers.get("upgrade");
+    if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+      return new Response("Expected Upgrade: websocket", { status: 426 });
+    }
+    const PairCtor = globalThis.WebSocketPair || this.env.__SCOTTY_SIM_WS_PAIR;
+    if (!PairCtor) {
+      return new Response("WebSocketPair unavailable in this runtime", { status: 501 });
+    }
+    const pair = new PairCtor();
+    const [client, server] = Object.values(pair);
+    if (typeof this.ctx.acceptWebSocket === "function") {
+      this.ctx.acceptWebSocket(server);
+    } else if (typeof server.accept === "function") {
+      server.accept();
+    }
+    const state = this._loadState();
+    server.send(
+      JSON.stringify({
+        type: "snapshot",
+        actor: this.spec.actorName,
+        state,
+        done: this._isDone(state),
+      }),
+    );
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws, rawMessage) {
+    let data;
+    try {
+      const text = typeof rawMessage === "string" ? rawMessage : new TextDecoder().decode(rawMessage);
+      data = JSON.parse(text);
+    } catch {
+      ws.send(JSON.stringify({ type: "error", status: 400, error: "invalid JSON message" }));
+      return;
+    }
+
+    const action = data.action || data.type;
+    if (!action || typeof action !== "string") {
+      ws.send(JSON.stringify({ type: "error", status: 400, error: "missing `action` field" }));
+      return;
+    }
+    if (action === "state" || action === "snapshot") {
+      const state = this._loadState();
+      ws.send(JSON.stringify({ type: "snapshot", actor: this.spec.actorName, state, done: this._isDone(state) }));
+      return;
+    }
+
+    let args;
+    if (Array.isArray(data.args)) {
+      args = data.args;
+    } else {
+      const paramNames = (this.spec.actionParams && this.spec.actionParams[action]) || [];
+      args = paramNames.map((p) => data[p]);
+    }
+
+    const res = await this.invokeAction(action, args);
+    if (res.ok) {
+      ws.send(JSON.stringify({ type: "ack", action, ok: true, state: res.state, done: res.done }));
+    } else {
+      ws.send(JSON.stringify({ type: "error", action, status: res.status || 409, error: res.error }));
+    }
+  }
+
+  async webSocketClose(ws, code, reason) {
+    try {
+      ws.close(code || 1000, reason || "closed");
+    } catch {
+      // Already closed.
+    }
+  }
+
+  async webSocketError(ws) {
+    try {
+      ws.close(1011, "websocket error");
+    } catch {
+      // Already closed.
+    }
   }
 
   async deliver(msgId, msg) {
@@ -667,6 +778,9 @@ export class ScottyDurableObject {
       const res = await this.stepLocal(body.input || {}, body.branch ?? null);
       return Response.json(res, { status: res.ok ? 200 : 409 });
     }
+    if (url.pathname === "/__scotty/ws") {
+      return this.handleWebSocket(request);
+    }
     return new Response("Not Found", { status: 404 });
   }
 }
@@ -790,6 +904,7 @@ class SimStorage {
   constructor() {
     this.sql = new SimSql();
     this.alarmAt = null;
+    this.websockets = new Set();
   }
 
   transactionSync(fn) {
@@ -804,6 +919,42 @@ class SimStorage {
 
   async setAlarm(ts) {
     this.alarmAt = ts;
+  }
+}
+
+class SimWebSocket {
+  constructor(peer = null) {
+    this.peer = peer;
+    this.closed = false;
+    this.received = [];
+    this._onMessage = null;
+    this._onClose = null;
+  }
+  send(data) {
+    if (this.closed || !this.peer || this.peer.closed) return;
+    this.peer.received.push(data);
+    if (this.peer._onMessage) {
+      this.peer._onMessage(data);
+    }
+  }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    if (this._onClose) this._onClose(code, reason);
+    if (this.peer && !this.peer.closed) {
+      this.peer.closed = true;
+      if (this.peer._onClose) this.peer._onClose(code, reason);
+    }
+  }
+}
+
+class SimWebSocketPair {
+  constructor() {
+    const client = new SimWebSocket();
+    const server = new SimWebSocket(client);
+    client.peer = server;
+    this[0] = client;
+    this[1] = server;
   }
 }
 
@@ -829,6 +980,7 @@ export class ScottySim {
     const env = {
       __SCOTTY_SIM_MANUAL_FLUSH: this.manualFlush,
       __SCOTTY_BYPASS_ACCESS: this.bypassAccess,
+      __SCOTTY_SIM_WS_PAIR: SimWebSocketPair,
     };
     for (const [binding, ActorClass] of Object.entries(this.classes)) {
       env[binding] = {
@@ -852,11 +1004,69 @@ export class ScottySim {
     if (!this.storages.has(id)) {
       this.storages.set(id, new SimStorage());
     }
+    const storage = this.storages.get(id);
     if (!this.instances.has(id)) {
-      const ctx = { id, storage: this.storages.get(id) };
+      const sim = this;
+      const ctx = {
+        id,
+        storage,
+        acceptWebSocket(serverWs) {
+          storage.websockets.add(serverWs);
+          serverWs._onClose = () => {
+            storage.websockets.delete(serverWs);
+          };
+        },
+        getWebSockets() {
+          return [...storage.websockets].filter((ws) => !ws.closed);
+        },
+      };
       this.instances.set(id, new ActorClass(ctx, this.env));
     }
     return this.instances.get(id);
+  }
+
+  /**
+   * Connect a simulated Hibernatable WebSocket client to a DO instance.
+   * Survives `sim.evict(id)` just like Cloudflare Durable Object WebSocket Hibernation!
+   */
+  async connectWs(scopeId, fieldName, memberKey = null) {
+    const spec = this.topology[fieldName];
+    if (!spec) throw new Error(`unknown topology field ${fieldName}`);
+    const ActorClass = this.classes[spec.doBinding];
+    const id =
+      memberKey != null
+        ? `${spec.doBinding}::${scopeId}:${memberKey}`
+        : `${spec.doBinding}::${scopeId}`;
+    const inst = this._getInstance(spec.doBinding, ActorClass, id);
+    const pair = new SimWebSocketPair();
+    const [client, server] = [pair[0], pair[1]];
+    inst.ctx.acceptWebSocket(server);
+    const state = inst._loadState();
+    server.send(
+      JSON.stringify({
+        type: "snapshot",
+        actor: inst.spec.actorName,
+        state,
+        done: inst._isDone(state),
+      }),
+    );
+
+    const sim = this;
+    return {
+      received: client.received,
+      messages() {
+        return client.received.map((s) => JSON.parse(s));
+      },
+      async sendJson(obj) {
+        // Re-acquire live instance (wakes DO if evicted — true hibernation semantics!).
+        const live = sim._getInstance(spec.doBinding, ActorClass, id);
+        await live.webSocketMessage(server, JSON.stringify(obj));
+      },
+      async close() {
+        const live = sim._getInstance(spec.doBinding, ActorClass, id);
+        await live.webSocketClose(server, 1000, "client close");
+      },
+    };
   }
 
   /** Simulate a Cloudflare Durable Object eviction/restart (drops JS heap, keeps SQLite). */

@@ -1,7 +1,8 @@
 use chat;
 
 type User = String;
-const MAX_MSGS = 10000;
+type MsgText = String;
+const MAX_MSGS = 200;
 
 app ChatApp {
     domain = env("CHAT_DOMAIN");
@@ -13,11 +14,14 @@ app ChatApp {
 
         durable_object room(Room) {
             state = sqlite;
+            broadcast on [join, leave, post, kick];
         }
     }
 
     route POST "/rooms/:room_id/join"  -> Chat[room_id].room.join(body.user);
     route POST "/rooms/:room_id/leave" -> Chat[room_id].room.leave(body.user);
-    route POST "/rooms/:room_id/post"  -> Chat[room_id].room.post(body.user);
+    route POST "/rooms/:room_id/post"  -> Chat[room_id].room.post(body.user, body.text);
+    route POST "/rooms/:room_id/kick"  -> Chat[room_id].room.kick(body.user);
     route GET  "/rooms/:room_id"       -> Chat[room_id].state();
+    route WS   "/rooms/:room_id/ws"    -> Chat[room_id].room;
 }

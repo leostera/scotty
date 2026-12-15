@@ -26,6 +26,9 @@ cargo gc build --release -p scotty
 
 # Run deterministic DO simulation (evictions, drops, duplicates, reordering)
 ./target/release/scotty sim examples/two_phase.scotty --seeds 50 --faults drop,duplicate,reorder,crash
+
+# Preflight (spock check + DO-DST + wrangler dry-run) or deploy with Access verification
+./target/release/scotty deploy examples/chat.scotty --domain chat.example.com --dry-run
 ```
 
 ## Architecture

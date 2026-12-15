@@ -33,6 +33,13 @@ impl GeneratedBundle {
 }
 
 pub fn generate(dep: &Deployment) -> Result<GeneratedBundle, String> {
+    generate_with_domain(dep, None)
+}
+
+pub fn generate_with_domain(
+    dep: &Deployment,
+    resolved_domain: Option<&str>,
+) -> Result<GeneratedBundle, String> {
     let mut files = BTreeMap::new();
     files.insert(PathBuf::from("src/runtime.mjs"), RUNTIME_MJS.to_string());
 
@@ -68,7 +75,7 @@ pub fn generate(dep: &Deployment) -> Result<GeneratedBundle, String> {
     let index_mjs = emit_index_mjs(dep, &hook_imports)?;
     files.insert(PathBuf::from("src/index.mjs"), index_mjs);
 
-    let wrangler = emit_wrangler_jsonc(dep);
+    let wrangler = emit_wrangler_jsonc(dep, resolved_domain);
     files.insert(PathBuf::from("wrangler.jsonc"), wrangler);
 
     Ok(GeneratedBundle { files })
@@ -221,11 +228,15 @@ fn emit_actor_class(
     // Actions
     writeln!(out, "      actions: {{").unwrap();
     let mut param_types_js = Vec::new();
+    let mut param_names_js = Vec::new();
     for m in &actor.methods {
         if m.kind != spock::FnKind::Action {
             continue;
         }
         let param_names = m.params.iter().map(|p| p.name.text.clone()).collect::<Vec<_>>();
+        let p_names_quoted =
+            param_names.iter().map(|n| js_str(n)).collect::<Vec<_>>().join(", ");
+        param_names_js.push(format!("{}: [{p_names_quoted}]", m.name.text));
         let p_types = m
             .params
             .iter()
@@ -252,6 +263,7 @@ fn emit_actor_class(
         .unwrap();
     }
     writeln!(out, "      }},").unwrap();
+    writeln!(out, "      actionParams: {{ {} }},", param_names_js.join(", ")).unwrap();
     writeln!(out, "      actionParamTypes: {{ {} }},", param_types_js.join(", ")).unwrap();
 
     // Decompose `loop(self)` into receiveHandlers & localBranches.
@@ -338,6 +350,10 @@ fn emit_actor_class(
         .join(", ");
     writeln!(out, "      afterHooks: {{ {afters_js} }},").unwrap();
 
+    // WebSocket broadcast actions
+    let bcasts_js = member.broadcasts.iter().map(|b| js_str(b)).collect::<Vec<_>>().join(", ");
+    writeln!(out, "      broadcasts: [{bcasts_js}],").unwrap();
+
     writeln!(out, "    }});").unwrap();
     writeln!(out, "  }}").unwrap();
     writeln!(out, "}}\n").unwrap();
@@ -403,10 +419,14 @@ fn emit_router_worker(out: &mut String, dep: &Deployment) {
     writeln!(out, "    let params;").unwrap();
 
     for route in &dep.summary.routes {
+        let http_method = match route.method {
+            scotty_syntax::ast::HttpMethod::Ws => "GET",
+            other => other.as_str(),
+        };
         writeln!(
             out,
             "    if (method === {} && (params = matchRoute({}, url.pathname))) {{",
-            js_str(route.method.as_str()),
+            js_str(http_method),
             js_str(&route.path),
         )
         .unwrap();
@@ -512,6 +532,29 @@ fn emit_router_worker(out: &mut String, dep: &Deployment) {
                 }
                 writeln!(out, "      return Response.json(snapshot);").unwrap();
             }
+            RouteCall::WebSocket { field, member_key } => {
+                let member = dep
+                    .summary
+                    .members
+                    .iter()
+                    .find(|m| m.field_name == field.text)
+                    .expect("validated member");
+                let do_name_js = match member_key {
+                    Some(k) => format!("`${{scopeId}}:${{{}}}`", compile_route_arg(k)),
+                    None => "scopeId".to_string(),
+                };
+                writeln!(
+                    out,
+                    "      const stub = env.{}.get(env.{}.idFromName({do_name_js}));",
+                    member.do_binding, member.do_binding
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "      return stub.fetch(new Request(\"http://do/__scotty/ws\", {{ headers: request.headers }}));"
+                )
+                .unwrap();
+            }
             RouteCall::ActorAction { field, member_key, action, args } => {
                 let member = dep
                     .summary
@@ -555,7 +598,7 @@ fn compile_route_arg(arg: &RouteArg) -> String {
     }
 }
 
-fn emit_wrangler_jsonc(dep: &Deployment) -> String {
+fn emit_wrangler_jsonc(dep: &Deployment, resolved_domain: Option<&str>) -> String {
     let mut bindings = Vec::new();
     let mut sqlite_classes = Vec::new();
     for m in &dep.summary.members {
@@ -584,7 +627,11 @@ fn emit_wrangler_jsonc(dep: &Deployment) -> String {
         ],
     });
 
-    if let Some(DomainSpec::Literal(domain, _)) = &dep.summary.domain {
+    let effective_domain = resolved_domain.map(str::to_owned).or_else(|| match &dep.summary.domain {
+        Some(DomainSpec::Literal(d, _)) => Some(d.clone()),
+        _ => None,
+    });
+    if let Some(domain) = &effective_domain {
         cfg["routes"] = serde_json::json!([
             { "pattern": domain, "custom_domain": true }
         ]);
@@ -593,7 +640,9 @@ fn emit_wrangler_jsonc(dep: &Deployment) -> String {
     let mut header = String::from(
         "// Generated by scotty (RFD0001). workers_dev and preview_urls are always disabled.\n",
     );
-    if let Some(DomainSpec::Env(var, _)) = &dep.summary.domain {
+    if effective_domain.is_none()
+        && let Some(DomainSpec::Env(var, _)) = &dep.summary.domain
+    {
         header.push_str(&format!(
             "// Configure your Access-protected custom domain via ${var}.\n"
         ));
