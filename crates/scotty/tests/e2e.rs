@@ -357,7 +357,7 @@ fn generated_cli_works_for_chat_and_two_phase() {
     assert!(help_text.contains("ws room --room-id <room_id>"));
 
     let mut child = Command::new("node")
-        .args([cli.to_str().unwrap(), "--sim", "ws", "room", "--room-id", "lobby"])
+        .args([cli.to_str().unwrap(), "--", "--sim", "ws", "room", "--room-id", "lobby"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -153,13 +153,15 @@ function parseArgs(argv) {{
   const flags = {{}};
   for (let i = 0; i < argv.length; i++) {{
     const tok = argv[i];
-    if (tok === "-h" || tok === "--help") {{
+    if (tok === "--") {{
+      continue;
+    }} else if (tok === "-h" || tok === "--help") {{
       flags.help = true;
     }} else if (tok === "--json") {{
       flags.json = true;
     }} else if (tok === "--sim") {{
       flags.sim = true;
-    }} else if (tok.startsWith("--")) {{
+    }} else if (tok.length > 2 && tok.startsWith("--")) {{
       const eq = tok.indexOf("=");
       if (eq !== -1) {{
         const k = tok.slice(2, eq).replace(/-/g, "_");
