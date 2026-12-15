@@ -479,8 +479,8 @@ const up = await worker.fetch(
   sim.env,
 );
 assert.equal(up.status, 200);
-assert.equal(sim.cfState.r2.BLOBS.get("default/d1"), JSON.stringify("hello-r2"));
-assert.equal(sim.cfState.kv.INDEX.get("default/d1"), JSON.stringify("Stored"));
+assert.equal(sim.cfState.r2.BLOBS.get("s1/d1"), JSON.stringify("hello-r2"));
+assert.equal(sim.cfState.kv.INDEX.get("s1/d1"), JSON.stringify("Stored"));
 
 // Duplicate upload rejected by Spock `require !self.blobs.has(id)` -> 409!
 const dup = await worker.fetch(
@@ -503,8 +503,8 @@ const rm = await worker.fetch(
   sim.env,
 );
 assert.equal(rm.status, 200);
-assert.equal(sim.cfState.r2.BLOBS.has("default/d1"), false);
-assert.equal(sim.cfState.kv.INDEX.get("default/d1"), JSON.stringify("Deleted"));
+assert.equal(sim.cfState.r2.BLOBS.has("s1/d1"), false);
+assert.equal(sim.cfState.kv.INDEX.get("s1/d1"), JSON.stringify("Deleted"));
 console.log("DOC_STORE_OK");
 "#;
     std::fs::write(doc_dir.path().join("test_doc.mjs"), doc_test_js).unwrap();

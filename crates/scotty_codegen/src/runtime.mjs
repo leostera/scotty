@@ -956,6 +956,11 @@ export class ScottyDurableObject {
 
   async fetch(request) {
     const url = new URL(request.url);
+    const scopeHeader = request.headers.get("x-scotty-scope-id");
+    if (scopeHeader && this._meta().scopeId !== scopeHeader) {
+      const cur = this._meta();
+      this._setMeta({ ...cur, scopeId: scopeHeader });
+    }
     const body = request.method === "POST" ? await request.json().catch(() => ({})) : {};
 
     if (url.pathname === "/__scotty/configure") {

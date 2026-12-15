@@ -587,7 +587,7 @@ fn emit_router_worker(out: &mut String, dep: &Deployment) {
                 .unwrap();
                 writeln!(
                     out,
-                    "      return stub.fetch(new Request(\"http://do/__scotty/ws\", {{ headers: request.headers }}));"
+                    "      const wsHeaders = new Headers(request.headers);\n      wsHeaders.set(\"x-scotty-scope-id\", scopeId);\n      return stub.fetch(new Request(\"http://do/__scotty/ws\", {{ headers: wsHeaders }}));"
                 )
                 .unwrap();
             }
@@ -611,7 +611,7 @@ fn emit_router_worker(out: &mut String, dep: &Deployment) {
                 .unwrap();
                 writeln!(
                     out,
-                    "      return stub.fetch(\"http://do/__scotty/action\", {{ method: \"POST\", headers: {{ \"content-type\": \"application/json\" }}, body: JSON.stringify({{ action: {}, args: [{args_js}] }}) }});",
+                    "      return stub.fetch(\"http://do/__scotty/action\", {{ method: \"POST\", headers: {{ \"content-type\": \"application/json\", \"x-scotty-scope-id\": scopeId }}, body: JSON.stringify({{ action: {}, args: [{args_js}] }}) }});",
                     js_str(&action.text)
                 )
                 .unwrap();
